@@ -37,6 +37,36 @@ zstd 帧带 checksum、可独立解码，帧边界能用纯结构扫描定位。
 
 `lib/fast-load.js` 替换 `SessionCorpus.prototype.load`：全部事件与 header 都已冻结时共享引用，否则退回原实现。每 60 秒输出 `FASTLOAD hits=N coldFallback=M`。
 
+## 利用单飞合并解决并发重复解码
+
+`SessionObservationReader.acquire()` 先查 `cachedEntry()`，未命中就直接 `loadSource()`，**没有 in-flight 合并**。并发进来时每个调用方都看到空缓存，于是各解一遍。打开一个 20 MB / 19,347 事件的会话，实测同一时刻四次整份解码：
+
+| 调用方 | 耗时 |
+|---|---|
+| `WebController.follow` → `HistoryController.usingObservation` | 4614 ms |
+| `ApiSessionAgentController.resume` | 6198 ms |
+| `Proxy.list`（网关 RPC） | 9976 ms |
+| `dsh-agent-loop`（raceAbort） | 15331 ms |
+
+这些解码是同步切片，尾部读被挤在后面：`EMIT firstpaint=11391ms`（同会话正常 139 ms），整次打开 38.3 s。
+
+`lib/load-flight.js` 给 `loadSource` 加单飞：按会话 id 合并，第一个调用方 decode、其余 join。共享解码**不带调用方 signal**（一个调用方取消不该带走其他人的结果），但每个调用方仍用自己的 signal 决定要不要继续等。实测三路并发合成一次：`LOAD-FLIGHT lead done=4678ms waiters=2`。
+
+## 利用进程内强制回收解决临界堆
+
+两次 OOM 形态相同：几十秒内连开十几个大会话把堆推到 3.8 GB（上限 4192 MB）。
+
+`lib/heap-guard.js` 用 `node:inspector` 的 `HeapProfiler.collectGarbage` 在进程内强制一次全量 mark-compact，不需要 `--expose-gc`、不改启动参数。实测（独立进程）：丢弃引用后强制一次，230 MB → 4 MB，52 ms；后续 8 ms。平时开销只有每 1.5 秒一次 `memoryUsage()`。
+
+采集**无收益时退避**：一次回收 < 32 MB 就把冷却放大十倍（3 s → 30 s → 300 s），堆降到「阈值 − 256 MB」以下时复位。因为饱和态下对象全可达，每次强制回收实测要 2.2–2.5 s 才收回 5–26 MB，每三秒触发一次等于 40% 主线程花在收不动的回收上。
+
+## 不缓存超大会话
+
+字节预算原先有 `memo.size > 1` 的守卫，单条超大条目永远留得下：两条大会话把 `used` 顶到 1755 MB，而预算是 500 MB。
+
+超过 `MAX_CACHED_EVENTS = 20000` 事件的会话直接不缓存，并顺手清掉同 id 的旧条目以释放配额。阈值定在 2 万是安全的：实测 `MEMO-MISS` 的 size 中位只有 2.9 MB，真正被频繁切换的是小会话；而超大会话单次重解码要 1.8–5.4 秒、单条占 100–300 MB（实测表见文末）。
+
+重新安装时会**接管**宿主里已有的条目（`MEMOBUDGET-ADOPT`）：热重载给新实例一个空账本，上一次实例的条目否则再也不会被淘汰。实测 `entries=6 used=980MB evicted=4 after=359MB`。
 ## 利用消息窗口收敛解决热开膨胀
 
 原实现热开使用 `maxMessages: 500` + `turnWindow: { minMessages: 50, minTurns: 2 }`。膨胀来自 `minTurns: 2`：大会话单轮即 300+ 事件，500 的硬预算没机会生效。
@@ -101,6 +131,9 @@ zstd 帧带 checksum、可独立解码，帧边界能用纯结构扫描定位。
 | 主线程卡顿 | `LAG` | 卡顿时长、距冷开的毫秒数 |
 | 冷读分段 | `PROFILE` | 读文件 / 解压+parse / 校验+冻结 |
 | GC 归因 | `GCS` | 卡顿是否由 GC 引起 |
+| 单飞合并 | `LOAD-FLIGHT lead` / `LOAD-FLIGHT join` | 该会话解了几次、几路在等 |
+| 解码缓存 | `MEMO-MISS` / `MEMO-SKIP-OVERSIZE` / `MEMOBUDGET-ADOPT` / `MEMOBUDGET-PRESSURE` | 谁解了多大、哪些被拒绝、接管了多少旧条目 |
+| 强制回收 | `HEAPGUARD-ARMED` / `HEAPGUARD gc` / `HEAPGUARD reset` | 回收前后、耗时、冷却与退避 |
 
 `PROFILE` 通过替换 `readStoredLog` / `decodeStoredLog` / `readZstdPrefix` 得到分段：
 
@@ -118,7 +151,10 @@ validate+freeze = decode − unzip+parse
   name: dsh-session-firstpaint
   config:
     maxMessages: 80              # 冷开与热开共用的消息上限
-    memoBudgetMb: 1500           # 解码缓存字节预算
+    memoBudgetMb: 500            # 解码缓存字节预算
+    heapGuardMb: 2800            # 超过就强制一次全量 GC
+    heapGuardCooldownMs: 3000    # 两次强制 GC 的最小间隔
+    heapGuardIntervalMs: 1500    # 堆检查周期
     memoHeapHighWaterMb: 3000    # 堆压力高水位
     historyPageEvents: 300       # 翻页统计阈值
     historyRewrite: false        # 改写翻页回包（会跳页）

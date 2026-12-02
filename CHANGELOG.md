@@ -1,5 +1,94 @@
 # Changelog
 
+## 0.4.0
+
+Two new modules and four corrections, all of them removing work rather than
+caching more.
+
+### `lib/load-flight.js` — one decode per session, not four
+
+`SessionObservationReader.acquire()` checks `cachedEntry()` and, on a miss, calls
+`loadSource()` directly. There is no in-flight merge, so concurrent callers all see
+an empty cache and each decode the whole log. Opening one 20 MB / 19,347-event
+session produced four decodes:
+
+```
+WebController.follow -> HistoryController.usingObservation   open=4614ms
+ApiSessionAgentController.resume                             open=6198ms
+Proxy.list (gateway RPC)                                     open=9976ms
+dsh-agent-loop (raceAbort)                                   open=15331ms
+```
+
+Those decodes are synchronous slices. The tail read that serves first-paint queued
+behind them: `EMIT firstpaint=11391ms` where the same session normally paints in
+139 ms; the whole open took 38.3 s.
+
+The patch wraps `SessionObservationReader.prototype.loadSource` with single-flight
+keyed by session id. The shared decode runs **without** any caller's signal — a
+cancelled caller must not discard the result for the others — while each caller
+still races its own signal against the shared promise. Measured after:
+`LOAD-FLIGHT lead done=4678ms waiters=2`, three callers, one decode.
+
+### `lib/heap-guard.js` — force a collection near the ceiling
+
+Both OOM crashes were the same shape: a dozen large sessions opened within tens of
+seconds pushed the heap to 3.8 GB of the 4192 MB limit.
+
+`node:inspector`'s `HeapProfiler.collectGarbage` can force a full mark-compact
+in-process, with no `--expose-gc` and no startup flags. Measured standalone:
+dropping references and forcing once took 230 MB to 4 MB in 52 ms; later passes
+8 ms. The guard polls `heapUsed` every 1.5 s and collects only above 2800 MB with a
+3 s cooldown, and backs off tenfold per unproductive pass (under 32 MB reclaimed,
+3 s → 30 s → 300 s) because at saturation the objects are reachable and each full
+collection cost 2.2–2.5 s to recover 5–26 MB.
+
+### `lib/memo-budget.js` — oversized sessions are not cached
+
+The byte budget had a `memo.size > 1` guard, so a single oversized entry always
+survived. Two large sessions held `used=1755MB` against a 500 MB budget.
+
+Standalone cold-decode cost (read + frame scan + zstd + `JSON.parse`, without
+freeze or clone):
+
+| session | size | events | total |
+|---|---|---|---|
+| 759b2019 | 50.9 MB | 57,880 | 5421 ms |
+| 34a25a9c | 24.8 MB | 52,587 | 2528 ms |
+| ea31eafb | 25.1 MB | 36,040 | 2594 ms |
+| 310865a9 | 25.5 MB | 45,129 | 1952 ms |
+| a84d0598 | 21.3 MB | 22,139 | 1823 ms |
+
+Sessions above `MAX_CACHED_EVENTS = 20000` events are now refused outright, and a
+stale entry of the same id is dropped so it stops occupying quota. The threshold is
+safe because the observed `MEMO-MISS` size median is 2.9 MB.
+
+Re-installing also adopts entries the host already holds (`MEMOBUDGET-ADOPT`),
+because a hot reload otherwise leaves them permanently unaccounted:
+`entries=6 used=980MB evicted=4 after=359MB`.
+
+### `lib/fast-load.js` — cold path shares frozen events
+
+The cold pass-through was justified by racing the host into a double decode;
+`load-flight` merges those now, and the pass-through left the host's own
+`structuredClone` of already-deep-frozen events in place — about 240 MB for 52,583
+events. The cold path shares every frozen event and clones only synthetic closers,
+guarded by `eventState === 'shared-frozen'` and header identity.
+Measured: `FASTLOAD live=0 cold=6 shared=199979 cloned=0`.
+
+### `lib/prefetch.js` — warm the sessions that get opened
+
+`ENTRY_MAX_BYTES` 256 KB → 3 MB (turn-aligned windows are 384 KB–1.33 MB, so 35 of
+42 targets were rejected); targets sorted by file `mtime` newest first
+(`persistence.list()` is ascending session id, so building in that order kept
+whichever ids sorted last); and a full budget stops the pass instead of building all
+42 and evicting — `built=9/42 skippedBudget=32` in 2.2 s.
+
+### Caller attribution
+
+`PROFILE-OPEN` now records who triggered the decode, stripping plugin, Node
+internals and the Cordis service-proxy frame, keeping up to eight frames with async
+continuations and shortening paths to `package/lib/file:line`. This is what named
+the four concurrent decodes.
 ## 0.3.0
 
 Decoded-session cache is no longer capped at two entries, and the first-paint

@@ -35,20 +35,27 @@ function writeLog(dir, header, eventFrames) {
   return path
 }
 
-/** 造事件：turn/start 与 assistant/user 消息交替。 */
+/** 造事件：多轮对话，每轮 turn/start → user/assistant 交替 → turn/end。 */
 function makeEvents(count) {
   const events = []
   let seq = 0
-  events.push({ type: 'turn/start', seq: seq++, time: 1, data: { turn: 1 } })
-  for (let index = 0; index < count; index += 1) {
-    events.push({
-      type: index % 2 === 0 ? 'user/message' : 'assistant/message',
-      seq: seq++,
-      time: 2 + index,
-      data: { turn: 1, step: 1, message: { id: `m-${index}`, role: index % 2 === 0 ? 'user' : 'assistant', content: [{ type: 'text', text: `#${index}` }] } },
-    })
+  let turn = 0
+  let made = 0
+  while (made < count) {
+    turn += 1
+    events.push({ type: 'turn/start', seq: seq++, time: 1, data: { turn } })
+    // 每轮 10 条消息，模拟真实会话「一轮含多次消息」的形态。
+    for (let index = 0; index < 10 && made < count; index += 1) {
+      events.push({
+        type: index % 2 === 0 ? 'user/message' : 'assistant/message',
+        seq: seq++,
+        time: 2 + made,
+        data: { turn, step: 1, message: { id: `m-${made}`, role: index % 2 === 0 ? 'user' : 'assistant', content: [{ type: 'text', text: `#${made}` }] } },
+      })
+      made += 1
+    }
+    events.push({ type: 'turn/end', seq: seq++, time: 999, data: { turn, reason: { kind: 'completed' } } })
   }
-  events.push({ type: 'turn/end', seq: seq++, time: 999, data: { turn: 1, reason: { kind: 'completed' } } })
   return events
 }
 

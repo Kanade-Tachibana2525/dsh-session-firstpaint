@@ -31,6 +31,8 @@ import { installQueryFastPath } from './lib/query-fast.js'
 import { installPrefetch, PREFETCH_DEFAULTS } from './lib/prefetch.js'
 import { installHistoryCap } from './lib/history-cap.js'
 import { installMemoBudget, MEMO_BUDGET_DEFAULTS } from './lib/memo-budget.js'
+import { installHeapGuard } from './lib/heap-guard.js'
+import { installLoadFlight } from './lib/load-flight.js'
 
 export const name = 'session-firstpaint'
 
@@ -41,13 +43,45 @@ export const inject = [
   'sessionPersistence',
   'sessionQuery',
   'workspaceRegistry',
+  // 首屏快照要带 projections（整份会话的 sessionStats 等），
+  // 否则客户端没有基线，只能按已加载窗口折叠——实测一份 99 轮的会话
+  // 在状态栏只显示 2 轮（窗口内 3 轮被折成了 2 轮）。
+  'sessionProjectionCache',
 ]
 
 /** 未安装预缓存时的空实现，保证 follow 分支不必判空。 */
 const NULL_PREFETCH = {
   lookup: () => undefined,
+  drop: () => {},
   stop: () => {},
   stats: () => ({ hits: 0, misses: 0, built: 0, entries: 0, usedBytes: 0 }),
+}
+
+/**
+ * 从投影缓存取该会话的 client-visible 投影基线（零 I/O，读内存里的落盘记录）。
+ *
+ * 首屏窗口只含最近几轮事件；快照若不带 projections，客户端就只能按已加载窗口
+ * 折叠，于是状态栏把整份 99 轮的会话显示成 2 轮。这里把缓存里的 `sessionStats`
+ * 等值连同它的 `asOfSeq` 一起交给客户端，后续事件在其上继续推进。
+ *
+ * @param {object} ctx - 插件上下文。
+ * @param {object} header - 会话 header（身份见证：id / createdAt / cwd / isSeeded）。
+ * @param {string[] | undefined} keys - 只取需要的投影键，undefined 表示全部。
+ * @returns {{asOfSeq: number, values: object} | undefined} 无可用记录时为 undefined。
+ */
+function cachedProjectionBlock(ctx, header, keys) {
+  const cache = ctx.sessionProjectionCache
+  if (cache === undefined || typeof cache.cachedSnapshot !== 'function') return undefined
+  try {
+    const block = cache.cachedSnapshot(header, keys)
+    if (block === null || typeof block !== 'object') return undefined
+    if (typeof block.values !== 'object' || block.values === null) return undefined
+    if (Object.keys(block.values).length === 0) return undefined
+    if (!Number.isFinite(block.asOfSeq)) return undefined
+    return { asOfSeq: block.asOfSeq, values: block.values }
+  } catch {
+    return undefined
+  }
 }
 
 /** 打补丁标记，避免热重载时重复包装。 */
@@ -55,6 +89,21 @@ const PATCHED = Symbol.for('dsh.sessionFirstpaint.patched')
 
 /** 首屏目标消息条数；够渲染最近几轮对话即可。 */
 const DEFAULT_MAX_MESSAGES = 50
+
+/** 首屏目标轮数：优先按整轮对齐，比按条数截断更符合阅读习惯。 */
+const DEFAULT_TURN_WINDOW = 3
+
+/**
+ * 一轮太小的判定阈值（消息条数）。
+ * 3 轮加起来不足这个数时，再往前多吃一轮（最多到 {@link DEFAULT_TURN_MAX}）。
+ *
+ * 取 20 的依据：实测 17 个会话里 3 轮消息数中位 74，最小的几个是 9/11/11/19。
+ * 设 6 时一个都不触发（形同虚设），设 20 时恰好补上那 4 个太短的会话。
+ */
+const DEFAULT_TURN_MIN_MESSAGES = 20
+
+/** 「轮次不够就多吃一轮」的上限。 */
+const DEFAULT_TURN_MAX = 4
 
 /**
  * 客户端 `HISTORY_PAGE_OPTIONS.maxMessages` 的取值。
@@ -269,15 +318,37 @@ async function tryTailFirst(ctx, sessionId, log, config, prefetch, signal) {
   if (!location.path.endsWith('.jsonl.zstd')) return undefined
 
   // ---- 预缓存命中：尾部窗口已经在空闲时算好，直接用 ----
-  const cached = prefetch.lookup(location.path)
+  const cachedEntry = prefetch.lookup(location.path)
+  let cached = cachedEntry
   if (cached !== undefined) {
-    const totalMs = Date.now() - tStat
-    log(`首屏命中预缓存：${cached.records.length} 条事件，cursor=${cached.cursor}，用时 ${totalMs} ms`)
+    // 加固：预取快照必须与冷开采用同样的轮次对齐。旧缓存是按「消息数硬截」
+    // 算出来的，起点可能落在轮次中间——直接服务会让客户端看到半轮和缺失
+    // `turn/start` 的残片（实测 25 条，而同一会话正确窗口是 435 条）。
+    const wantsTurns = resolveTurnWindow(config) > 0
+    const firstEvent = cached.records?.[0]
+    const firstType = firstEvent?.event?.type ?? firstEvent?.type
+    const alignedOk = !wantsTurns || firstType === 'turn/start'
+    if (alignedOk) {
+      // 预缓存快照若没带投影基线，用缓存补上：否则状态栏按窗口折叠，
+      // 整份 99 轮的会话会显示成 2 轮。
+      if (cached.projections === undefined) {
+        const block = cachedProjectionBlock(ctx, stat.header)
+        if (block !== undefined) cached = { ...cached, projections: block }
+      }
+      const totalMs = Date.now() - tStat
+      log(`首屏命中预缓存：${cached.records.length} 条事件，cursor=${cached.cursor}，用时 ${totalMs} ms`)
+      diag(
+        `HIT-CACHED ${sessionId} stat=${statMs}ms total=${totalMs}ms`
+        + ` records=${cached.records.length} cursor=${cached.cursor}`
+        + ` proj=${cached.projections === undefined ? 'no' : 'yes'}`,
+      )
+      return cached
+    }
     diag(
-      `HIT-CACHED ${sessionId} stat=${statMs}ms total=${totalMs}ms`
-      + ` records=${cached.records.length} cursor=${cached.cursor}`,
+      `HIT-CACHED-UNALIGNED ${sessionId} first=${firstType}`
+      + ` records=${cached.records.length}`,
     )
-    return cached
+    prefetch.drop(location.path)
   }
 
   // 只读文件尾部，不整份载入：紧随其后的原实现还要把整份日志读一遍，
@@ -288,6 +359,9 @@ async function tryTailFirst(ctx, sessionId, log, config, prefetch, signal) {
     tail = await readTailEventsFromFile({
       path: location.path,
       maxMessages: resolveMaxMessages(config),
+      turnWindow: resolveTurnWindow(config),
+      turnMinMessages: resolveTurnMinMessages(config),
+      turnMaxTurns: resolveTurnMax(config),
       signal,
     })
   } catch (error) {
@@ -305,6 +379,9 @@ async function tryTailFirst(ctx, sessionId, log, config, prefetch, signal) {
   const totalMs = statMs + readMs
 
   const header = stat.header
+  // 整份会话的投影基线（sessionStats 等）：不带它，客户端只能按窗口折叠，
+  // 99 轮的会话会在状态栏显示成 2 轮。
+  const projections = cachedProjectionBlock(ctx, header)
   const snapshot = {
     type: 'snapshot',
     header: {
@@ -323,17 +400,19 @@ async function tryTailFirst(ctx, sessionId, log, config, prefetch, signal) {
     hasMore: tail.hasMore,
     // 冷会话没有活跃的 assistant 尝试；客户端要求这个字段存在。
     assistantStream: { revision: 0 },
-    // 故意不给 projections：客户端对 undefined 有分支，而给空 baseline 会把
-    // 已到达的投影行按 asOfSeq 清掉。投影留给原实现的完整读取推送。
+    // 带上投影缓存里的整份会话统计。取不到（无缓存记录/身份不符）时才省略，
+    // 那时客户端会退回按窗口折叠——这是旧的、会少报轮次的退化路径。
+    ...projections === undefined ? {} : { projections },
   }
-  log(`首屏命中：${tail.events.length} 条事件（${tail.messages} 条消息），cursor=${tail.cursor}，解码 ${tail.decodedFrames}/${tail.frames} 帧，只读 ${(tail.bytesRead / 1048576).toFixed(2)} MB，用时 ${totalMs} ms`)
+  log(`首屏命中：${tail.events.length} 条事件（${tail.messages} 条消息 / ${tail.turns} 轮），cursor=${tail.cursor}，解码 ${tail.decodedFrames}/${tail.frames} 帧，只读 ${(tail.bytesRead / 1048576).toFixed(2)} MB，用时 ${totalMs} ms`)
   diag(
     `HIT ${sessionId} bytesRead=${(tail.bytesRead / 1048576).toFixed(2)}MB`
     + ` window=${(tail.windowBytes / 1048576).toFixed(2)}MB fromStart=${tail.fromFileStart}`
     + ` stat=${statMs}ms read=${readMs}ms total=${totalMs}ms`
-    + ` events=${tail.events.length} messages=${tail.messages}`
+    + ` events=${tail.events.length} messages=${tail.messages} turns=${tail.turns}`
     + ` frames=${tail.decodedFrames}/${tail.frames}`
-    + ` payload=${tail.rawKB}KB->${tail.trimmedKB}KB cursor=${tail.cursor}`,
+    + ` payload=${tail.rawKB}KB->${tail.trimmedKB}KB cursor=${tail.cursor}`
+    + ` proj=${projections === undefined ? 'no' : `yes(${Object.keys(projections.values).length})`}`,
   )
   return snapshot
 }
@@ -406,6 +485,45 @@ function resolveMaxMessages(config) {
     return configured
   }
   return DEFAULT_MAX_MESSAGES
+}
+
+/**
+ * 解析首屏轮数目标。
+ * @param {object | undefined} config - 插件配置。
+ * @returns {number} 轮数；0 表示退回按条数截断。
+ */
+function resolveTurnWindow(config) {
+  const configured = config?.turnWindow
+  if (typeof configured === 'number' && Number.isSafeInteger(configured) && configured >= 0) {
+    return configured
+  }
+  return DEFAULT_TURN_WINDOW
+}
+
+/**
+ * 解析「一轮太小」的判定阈值。
+ * @param {object | undefined} config - 插件配置。
+ * @returns {number} 消息条数，低于它就多吃一轮；0 表示不启用。
+ */
+function resolveTurnMinMessages(config) {
+  const configured = config?.turnMinMessages
+  if (typeof configured === 'number' && Number.isSafeInteger(configured) && configured >= 0) {
+    return configured
+  }
+  return DEFAULT_TURN_MIN_MESSAGES
+}
+
+/**
+ * 解析「多吃一轮」的上限。
+ * @param {object | undefined} config - 插件配置。
+ * @returns {number} 最大轮数；0 表示不设上限。
+ */
+function resolveTurnMax(config) {
+  const configured = config?.turnMaxTurns
+  if (typeof configured === 'number' && Number.isSafeInteger(configured) && configured >= 0) {
+    return configured
+  }
+  return DEFAULT_TURN_MAX
 }
 
 /**
@@ -586,18 +704,32 @@ function installPatch(ctx, config, prefetch) {
     //   1. 上一次还没交出首帧（settled=false）——避免无谓启动；
     //   2. 上一次是冷会话——它首帧之后还有秒级的完整解码在抢主线程。
     // 热会话已出首帧时**不中断**：那没有昂贵后台工作，中断只会破坏渲染。
+    //
+    // 追加一条**必要**门槛：只驱逐「客户端自己已经放弃」的那条流。
+    //
+    // 因为 `activeOpen` 是单槽，这里只要新来一个不同会话的 open 就会顶掉前一个，
+    // 而客户端可能同时持有两条还在等待的 open（例如聊天面板 + 侧栏/树形预览，
+    // 或后台枚举与用户打开撞在一起）。此时前一条流的客户端 signal **没有** abort，
+    // 我们却把它掐掉，客户端就表现为「历史加载失败」——实测 36 MB 的
+    // session-6e78a916 冷开时只有 BEGIN、没有 HIT/MISS，两秒后出现
+    // superseded 取消，正是被这条规则误伤（tryTailFirst 的中止分支静默返回后，
+    // 回落到原实现时合并信号已 aborted，于是一个快照都交不出去）。
+    //
+    // 键盘快速切会话的场景不受影响：切走时客户端会 abort 旧流，条件成立，
+    // 昂贵解码照样被中止。
     if (sessionId !== undefined) {
       const previous = activeOpen
       const worthEvicting = previous !== undefined
         && previous.sessionId !== sessionId
         && previous.controller.signal.aborted === false
+        && previous.clientSignal?.aborted === true
         && (previous.settled === false || previous.cold === true)
       if (worthEvicting) {
         noteFire('cancelled')
         previous.controller.abort(new Error('superseded by another session open'))
       }
       const controller = new AbortController()
-      const entry = { sessionId, controller, cold, settled: false }
+      const entry = { sessionId, controller, cold, settled: false, clientSignal: signal }
       activeOpen = entry
       try {
         yield* followBody.call(this, request, signal, controller.signal, cold, entry)
@@ -675,21 +807,14 @@ function installPatch(ctx, config, prefetch) {
     }
 
     if (cold) {
-      // 先把原实现跑起来：它在本体第一个 await 之前就建好 EventListener，
-      // 所以从现在起产生的事件都进它的缓冲队列，不会在我们出首屏的空窗里丢掉。
-      let inner
-      let pending
-      try {
-        inner = original.call(this, request, merged)[Symbol.asyncIterator]()
-        pending = inner.next()
-        // 立刻观察拒绝，避免未处理拒绝。
-        void pending.catch(() => undefined)
-      } catch (error) {
-        log(`启动原实现失败，直接转交：${String(error)}`)
-        diag(`MISS inner-start-failed ${sessionId} ${String(error)}`)
-        inner = undefined
-      }
-
+      // 先做尾部读，**不要**同时把原实现跑起来。
+      //
+      // 原实现的完整解码是同步的、按 500 ms 切片占住事件循环（实测 45.6 MB 会话
+      // 切成 5 段、每段 500~518 ms，占整个 open 的 75%）。一旦先启动它，尾部读的
+      // 文件 I/O 回调就要排队等这些切片，实测被拖到 171 ms；而先做尾部读只要 65 ms。
+      //
+      // 更要紧的是那个 500 ms 的**第一片**：微任务优先级高于 I/O 与定时器，所以它
+      // 会抢在快照真正写上线之前跑完，用户看到的就是「几秒之后才出字」。
       let snapshot
       try {
         // 把插件的取消信号一起传下去：尾部读内部的解压循环会检查它。
@@ -700,34 +825,67 @@ function installPatch(ctx, config, prefetch) {
         snapshot = undefined
       }
 
-      if (inner !== undefined) {
-        if (snapshot !== undefined) {
-          diag(`EMIT ${sessionId} firstpaint=${Date.now() - tFollow}ms`)
-          const tEmit = Date.now()
-          // 冷会话首帧交出后**仍然**标记 settled，但它 `cold=true`，
-          // 驱逐判定里依然会被中断——因为首帧之后还有秒级的完整解码
-          // 在抢主线程，那才是必须打断的部分。
-          if (entry !== undefined) entry.settled = true
-          yield snapshot
-          try {
-            // 丢弃原实现那份等价 opening（cursor 与上面同一个尾部 seq）。
-            const opening = await pending
-            diag(`OPENING ${sessionId} resumeWatch=${Date.now() - tEmit}ms afterEmit total=${Date.now() - tFollow}ms cursor=${opening.done === true ? 'done' : opening.value?.cursor}`)
-            if (opening.done === true) return
-            // 首屏之后的完整读取是最贵的一段（秒级同步解码）。
-            // 一旦被新会话取代就立刻退出，不要继续抢主线程。
-            for (;;) {
-              if (aborted()) return
-              const next = await inner.next()
-              if (next.done === true) return
-              yield next.value
-            }
-          } finally {
-            await inner.return?.(undefined)
-          }
-          return
+      let inner
+      let pending
+      /**
+       * 启动宿主原实现。
+       *
+       * 推迟到首帧之后启动不会漏事件：原实现在本体第一个 await 之前就建好
+       * `EventListener`，而会话要等那次 await 里的 `usingObservation` 完成才会
+       * 被 prepare/enter 变成 live；在那之前根本不可能产生属于本会话的事件。
+       * 实测这段同步段只有 0.4~0.5 ms。
+       */
+      const startInner = () => {
+        try {
+          inner = original.call(this, request, merged)[Symbol.asyncIterator]()
+          pending = inner.next()
+          // 立刻观察拒绝，避免未处理拒绝。
+          void pending.catch(() => undefined)
+          return true
+        } catch (error) {
+          log(`启动原实现失败，直接转交：${String(error)}`)
+          diag(`MISS inner-start-failed ${sessionId} ${String(error)}`)
+          inner = undefined
+          pending = undefined
+          return false
         }
-        // 没走快路径：把已经启动的迭代器原样转交，不重复启动。
+      }
+
+      if (snapshot !== undefined) {
+        const tEmit = Date.now()
+        diag(`EMIT ${sessionId} firstpaint=${tEmit - tFollow}ms`)
+        // 冷会话首帧交出后**仍然**标记 settled，但它 `cold=true`，
+        // 驱逐判定里依然会被中断——因为首帧之后还有秒级的完整解码
+        // 在抢主线程，那才是必须打断的部分。
+        if (entry !== undefined) entry.settled = true
+        yield snapshot
+        // 让出一次完整的事件循环：把已排队的 socket 写冲出去，让渲染进程真的
+        // 收到并画出这一帧。这一步之后才允许解码开始抢主线程。
+        const tFlush = Date.now()
+        await new Promise(resolve => setTimeout(resolve, 0))
+        diag(`FLUSH ${sessionId} flushWait=${Date.now() - tFlush}ms`)
+        if (!startInner()) return
+        try {
+          // 丢弃原实现那份等价 opening（cursor 与上面同一个尾部 seq）。
+          const opening = await pending
+          diag(`OPENING ${sessionId} resumeWatch=${Date.now() - tEmit}ms afterEmit total=${Date.now() - tFollow}ms cursor=${opening.done === true ? 'done' : opening.value?.cursor}`)
+          if (opening.done === true) return
+          // 首屏之后的完整读取是最贵的一段（秒级同步解码）。
+          // 一旦被新会话取代就立刻退出，不要继续抢主线程。
+          for (;;) {
+            if (aborted()) return
+            const next = await inner.next()
+            if (next.done === true) return
+            yield next.value
+          }
+        } finally {
+          await inner.return?.(undefined)
+        }
+        return
+      }
+
+      // 尾部读没成功：回到原实现，先启动再把它的首帧原样转交。
+      if (startInner()) {
         try {
           const first = await pending
           if (first.done === true) return
@@ -794,7 +952,12 @@ export function apply(ctx, config) {
       prefetch = installPrefetch({
         persistence: ctx.sessionPersistence,
         workspaceRegistry: ctx.workspaceRegistry,
+        projectionCache: ctx.sessionProjectionCache,
         maxMessages: () => resolvePrefetchMessages(config),
+        // 与冷开同一套窗口参数：否则预取窗口会按「消息数硬截」切在轮次中间。
+        turnWindow: () => resolveTurnWindow(config),
+        turnMinMessages: () => resolveTurnMinMessages(config),
+        turnMaxTurns: () => resolveTurnMax(config),
         diag,
         budgetBytes: resolvePrefetchBudget(config),
         delayMs: config?.prefetchDelayMs,
@@ -839,6 +1002,8 @@ export function apply(ctx, config) {
       sessionController: ctx.sessionController,
       pageEvents: config?.historyPageEvents,
       rewrite: config?.historyRewrite === true,
+      turnMinMessages: config?.historyTurnMinMessages,
+      trimStream: config?.historyTrimStream,
       diag,
     }),
     'session-firstpaint: history page cap',
@@ -891,6 +1056,27 @@ export function apply(ctx, config) {
     }),
     'session-firstpaint: stall attribution',
   )
+  // 堆压力护栏：堆接近 4192 MB 上限时，进程内强制一次全量 GC。
+  // 两次 OOM 都是「几十秒连开十几个大会话」把堆推到 3.8 GB；强制 GC 能把
+  // 「本该回收却没回收」的那部分收掉，把撞上限的时间往后推。平时开销只有
+  // 每 1.5 秒一次 memoryUsage()，实测空闲 982 MB 永不触发。
+  ctx.effect(
+    () => installHeapGuard({
+      highWaterMb: config?.heapGuardMb,
+      cooldownMs: config?.heapGuardCooldownMs,
+      intervalMs: config?.heapGuardIntervalMs,
+      diag,
+    }),
+    'session-firstpaint: heap guard',
+  )
+  // 单飞合并：同一个会话在打开时会被 follow / agent resume / list 三路并发
+  // 要求整份解码，而 session-query 的 acquire() 没有 in-flight 合并，
+  // 于是同一个 20 MB 会话被解了 4 次（4.6/6.2/10.0/15.3 s），主线程被占满，
+  // 首屏从 139 ms 变成 11.4 s。这里只合并重复工作，不增加任何缓存。
+  ctx.effect(
+    () => installLoadFlight({ sessionQuery: ctx.sessionQuery, diag }),
+    'session-firstpaint: load flight',
+  )
   // 一次性采样：默认 30 s 后自动停，全程只采一次、只停一次。
   if (config?.sample === true) {
     ctx.effect(
@@ -907,7 +1093,7 @@ export function apply(ctx, config) {
     )
   }
   // 插件装载/重载时留一条记录，用来确认磁盘上的新代码确实被加载了。
-  diag(`INSTALL maxMessages=${resolveMaxMessages(config)} segmented=yes stallWatch=yes profile=yes memo=${resolveMemoBudget(config) / 1048576}MB historyRewrite=${config?.historyRewrite === true ? 'on' : 'off'} sample=${config?.sample === true ? 'on' : 'off'}`)
+  diag(`INSTALL maxMessages=${resolveMaxMessages(config)} turnWindow=${resolveTurnWindow(config)} turnMinMessages=${resolveTurnMinMessages(config)} turnMaxTurns=${resolveTurnMax(config)} segmented=yes stallWatch=yes profile=yes memo=${resolveMemoBudget(config) / 1048576}MB historyRewrite=${config?.historyRewrite === true ? 'on' : 'off'} sample=${config?.sample === true ? 'on' : 'off'}`)
 }
 
 /** 供离线自测读取的最近一次冷开时间，避免为测试导出内部状态。 */

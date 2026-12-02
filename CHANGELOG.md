@@ -1,5 +1,91 @@
 # Changelog
 
+## 0.4.2
+
+### `persistence.list` — replace the TTL with a push-model membership cache
+
+The cache added in 0.3.0 never hit: a 15-second TTL against callers that list
+every 15 minutes. Measured over a full day, `cacheHits=0` in every single
+window, and each call paid 1.27-1.38 s to walk 1,899 sessions and decompress
+every header frame.
+
+The first attempt was a pull model: recompute a content fingerprint (readdir
+plus stat, ~200 ms) and reuse the cached result when it matched. It worked, but
+it still touched the filesystem on every call. A watcher is strictly better —
+a hit costs nothing at all.
+
+`fs.watch(root, { recursive: true })` measured at 0.6 ms to set up, one handle,
+and it delivers events for the session files that are being written.
+
+### The invalidation predicate is the whole problem
+
+The first version marked the cache dirty on **any** event. On the live machine
+that produced 114 events in 90 seconds — all of them `change` on the files of
+the three sessions actively streaming — so the cache was permanently dirty and
+never hit.
+
+Going back to first principles: the member set of `persistence.list()` is
+decided by the directory tree alone. Appending to a session file does change
+`revision` and `sizeBytes` in the returned snapshots, but the only consumer of
+that snapshot (`summarizeCold` in `dsh-api-session-controller`) destructures
+just `header` and `formatStatus`:
+
+```js
+summarizeCold({ header, formatStatus }) { ... }
+```
+
+Nothing reads `revision` or `sizeBytes`. Content writes cannot affect the list,
+and invalidating on them is pure waste.
+
+The event shapes were measured rather than assumed:
+
+| action | events |
+|---|---|
+| append to a session file | `change` depth 2 (`project\session`), `change` depth 3 (`...\log`) |
+| create a session directory | `change` depth 1 (`project`), `rename` depth 2 (`...\new-session`), `rename` depth 3 |
+
+So the predicate is: **`rename` always counts, plus `change` at depth <= 1**.
+A depth-2 `change` is only the session directory's mtime moving, which is
+content, not membership.
+
+### Two bugs found while testing
+
+- **A boolean dirty flag loses events.** Marking clean after an `await` wipes any
+  event that arrived during the computation, returning a stale list. Replaced
+  with a generation counter: the value is sampled before the await and only that
+  value is acknowledged afterwards, so later events keep it dirty.
+- **Depth <= 2 was too coarse.** The append path emits a depth-2 `change` for the
+  session directory itself, which the first predicate treated as a membership
+  change. The tests caught it (`会话文件 append → 必须仍命中` failed); the event
+  shapes above are what fixed it.
+
+### Safety
+
+- The watcher erroring out marks the cache permanently dirty (and logs once).
+- No `root` on the instance means no caching at all — identical to the old path.
+- Cancelled calls still throw before the cache is consulted.
+- A fallback maximum age of 15 minutes covers `tracker.pendingEntries()` sessions
+  that have not reached the filesystem yet, so the worst case is a list that lags
+  by one refresh cycle — never a permanently wrong list.
+
+### Verification
+
+Isolated-process tests, all passing:
+
+| case | result |
+|---|---|
+| first call goes to the real implementation | pass |
+| five appends to a session file do not invalidate | pass |
+| a new session directory invalidates | pass |
+| deleting a log file invalidates | pass |
+| a membership change *during* computation is not lost | pass |
+| an unchanged repeat hits the cache | pass |
+| a cancelled call never returns the cache | pass |
+
+Live effect is not yet measurable to the same standard: the log shows `LIST-SLOW`
+once at 21:57 (the mandatory first computation after the reload) and then no
+further entries before activity stopped for the night. The predicate is verified;
+the hit rate on a working day is not.
 ## 0.4.1
 
 ### Reverts the event-count cutoff from 0.4.0 — it made things worse

@@ -81,6 +81,32 @@ MEMOBUDGET-IDLE-SWEEP idle=35s entries=1 used=158MB after=0MB
 ```
 
 重新安装时会**接管**宿主里已有的条目（`MEMOBUDGET-ADOPT`）：热重载给新实例一个空账本，上一次实例的条目否则再也不会被淘汰。实测 `entries=6 used=980MB evicted=4 after=359MB`。
+## 用「成员集合」判据缓存会话列表
+
+`persistence.list()` 每 15 分钟被调用一次，每次 1.27~1.38 秒（1,899 个会话，逐个解压 header 帧）。原先是 15 秒 TTL，永远撞不上，`cacheHits` 恒为 0。
+
+改成推模型：根目录装 `fs.watch`（建立 0.6 ms、1 个句柄），不脏就直接返回缓存，**命中时完全不碰文件系统**。
+
+判据本身才是难点。第一版「任何事件都置脏」在线上实测 90 秒收到 **114 个事件**——全部是正在流式写入的 3 个会话的文件 change，于是缓存永远是脏的。
+
+回到第一性原理：列表的**成员集合只由目录结构决定**。会话文件 append 确实会改变快照里的 `revision` 与 `sizeBytes`，但唯一的消费方 `summarizeCold` 只解构 `header` 与 `formatStatus`：
+
+```js
+summarizeCold({ header, formatStatus }) { ... }
+```
+
+没有任何人读 `revision`/`sizeBytes`，所以内容写入对列表结果没有影响，让它失效纯属浪费。
+
+实测事件形态（Windows）：
+
+| 动作 | 事件 |
+|---|---|
+| 会话文件 append | `change` depth=2（`项目\会话目录`）、`change` depth=3（`…\日志`） |
+| 新建会话目录 | `change` depth=1（`项目`）、`rename` depth=2（`…\新会话`）、`rename` depth=3 |
+
+所以判据收窄为：**`rename` 一律算，`change` 只在 depth ≤1 时算**。depth=2 的 `change` 只是会话目录 mtime 变化，属于内容而非成员。
+
+安全性：监听器出错则永久置脏；拿不到 `root` 就完全不缓存；取消信号先于缓存判断；另有 15 分钟上限兜住 `tracker.pendingEntries()` 里尚未落盘的会话——最坏情况是列表滞后一个刷新周期，不会永久错误。
 ## 利用消息窗口收敛解决热开膨胀
 
 原实现热开使用 `maxMessages: 500` + `turnWindow: { minMessages: 50, minTurns: 2 }`。膨胀来自 `minTurns: 2`：大会话单轮即 300+ 事件，500 的硬预算没机会生效。
@@ -148,6 +174,7 @@ MEMOBUDGET-IDLE-SWEEP idle=35s entries=1 used=158MB after=0MB
 | 单飞合并 | `LOAD-FLIGHT lead` / `LOAD-FLIGHT join` | 该会话解了几次、几路在等 |
 | 解码缓存 | `MEMO-MISS` / `MEMOBUDGET-ADOPT` / `MEMOBUDGET-PRESSURE` | 谁解了多大（含 events 数）、接管了多少旧条目 |
 | 空闲释放 | `MEMOBUDGET-IDLE-SWEEP` | 空闲多久后释放、释放了几条多少 MB |
+| 列表缓存 | `QUERYFAST list calls=/cacheHits=` / `LIST-WATCH-ERROR` | 列表命中率、监听器是否失效 |
 | 强制回收 | `HEAPGUARD-ARMED` / `HEAPGUARD gc` / `HEAPGUARD reset` | 回收前后、耗时、冷却与退避 |
 
 `PROFILE` 通过替换 `readStoredLog` / `decodeStoredLog` / `readZstdPrefix` 得到分段：

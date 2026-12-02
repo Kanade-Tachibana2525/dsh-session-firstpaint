@@ -1,5 +1,63 @@
 # Changelog
 
+## 0.4.1
+
+### Reverts the event-count cutoff from 0.4.0 — it made things worse
+
+0.4.0 refused to cache any session above 20,000 events, on the theory that the
+sessions being switched between are small. Measured on the live profile, the
+opposite happened.
+
+The open path requests the same session from several callers in sequence rather
+than once. `ea31eafb` (36,040 events) was decoded **three times in 11 seconds**:
+
+```
+17:41:27  PROFILE-OPEN open=1855ms decode=1854ms heap=+133MB   MEMO-SKIP-OVERSIZE
+17:41:29                                                      MEMO-SKIP-OVERSIZE
+17:41:33  PROFILE-OPEN open=6137ms decode=6136ms heap=+103MB   MEMO-SKIP-OVERSIZE
+17:41:38  PROFILE-OPEN open=8263ms decode=6136ms heap=+142MB   MEMO-SKIP-OVERSIZE
+```
+
+`load-flight` only merges callers that are concurrent; requests a few seconds
+apart still each decode. With the cache refusing the entry, all three decoded.
+Peak heap went **up** (3042 MB versus 2616 MB before the cutoff) and the heap
+guard fired eight full collections at roughly 1.5 s each. The cache is what
+absorbs exactly this kind of short-window repetition, so refusing it was
+self-defeating.
+
+### Replaced by three cooperating limits
+
+`lib/memo-budget.js` now caches oversized sessions again and bounds residency
+three ways:
+
+| limit | value | what it bounds |
+|---|---|---|
+| byte budget | 500 MB | which entries stay |
+| entry count | 3 | bursts — several large sessions opened back to back |
+| idle sweep | 30 s | stale residency — released once nothing has been written |
+
+The idle sweep is the part that addresses the original complaint. Before, an
+entry was only ever removed when the byte budget overflowed, and two large
+sessions sat at `used=1755MB` for hours. Now 30 seconds after the last
+`memoizeStoredLog` the whole cache is released:
+
+```
+MEMOBUDGET-IDLE-SWEEP idle=35s entries=1 used=158MB after=0MB
+```
+
+The sweep keys off time-since-last-write rather than a per-entry timestamp,
+because the host maintains recency itself on a hit — it does
+`coldLogMemo.delete(id); set(id, value)` without calling `memoizeStoredLog`, so a
+per-entry timestamp would not see the hit. "Has anyone written recently" is the
+reliable signal, and 30 s covers the measured burst window (11 s for three
+decodes of one session).
+
+`MEMO-MISS` also records `events=` now, and `MEMOBUDGET-ARMED` reports
+`maxEntries=` and `idleSweep=` so the active policy is visible in the log.
+
+Verified in an isolated process before reload: oversized sessions are cached
+again, the count limit holds at 3, the byte budget still evicts, a hit produces
+no new `MEMO-MISS`, and a real 35-second wait produced the sweep above.
 ## 0.4.0
 
 Two new modules and four corrections, all of them removing work rather than

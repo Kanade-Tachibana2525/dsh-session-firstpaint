@@ -60,11 +60,25 @@ zstd 帧带 checksum、可独立解码，帧边界能用纯结构扫描定位。
 
 采集**无收益时退避**：一次回收 < 32 MB 就把冷却放大十倍（3 s → 30 s → 300 s），堆降到「阈值 − 256 MB」以下时复位。因为饱和态下对象全可达，每次强制回收实测要 2.2–2.5 s 才收回 5–26 MB，每三秒触发一次等于 40% 主线程花在收不动的回收上。
 
-## 不缓存超大会话
+## 用「条数上限 + 空闲过期」管住解码缓存
 
-字节预算原先有 `memo.size > 1` 的守卫，单条超大条目永远留得下：两条大会话把 `used` 顶到 1755 MB，而预算是 500 MB。
+字节预算原先有 `memo.size > 1` 的守卫，单条超大条目永远留得下：两条大会话把 `used` 顶到 1755 MB，而预算是 500 MB。**没有「不用了就放」的语义**才是老数据赖着不走的根因——条目只在超预算时被挤出，实测能赖几个小时。
 
-超过 `MAX_CACHED_EVENTS = 20000` 事件的会话直接不缓存，并顺手清掉同 id 的旧条目以释放配额。阈值定在 2 万是安全的：实测 `MEMO-MISS` 的 size 中位只有 2.9 MB，真正被频繁切换的是小会话；而超大会话单次重解码要 1.8–5.4 秒、单条占 100–300 MB（实测表见文末）。
+中途试过「按事件数硬拒」（>2 万事件不缓存），线上实测证明是错的：打开一个会话并不是只请求一次，`ea31eafb`（36,040 事件）在 **11 秒内被三路请求各解一遍**（1854 + 6136 + 6136 ms，每次 +100~140 MB 堆）。`load-flight` 只能合并同时并发的调用，隔几秒的重复它管不了；缓存正是用来吸收这种短时重复的，硬拒等于自断。结果是峰值反而更高（3042 MB vs 2616 MB）、护栏多打了八次全量回收。
+
+现在三条策略一起用：
+
+| 维度 | 值 | 管什么 |
+|---|---|---|
+| 字节预算 | 500 MB | 留下哪些条目 |
+| 条数上限 | 3 | 突发——连续打开几个大会话 |
+| 空闲过期 | 30 秒 | 滞留——最近没有写入就整批释放 |
+
+30 秒的依据就是上面那个突发窗口（同一会话三次解码跨 11 秒）。判据用「距上次写入的时间」而不是逐条时间戳：宿主命中时会自己 `delete + set` 把条目移到队尾、**不经过 `memoizeStoredLog`**，逐条时间戳看不到这次命中。实测释放：
+
+```
+MEMOBUDGET-IDLE-SWEEP idle=35s entries=1 used=158MB after=0MB
+```
 
 重新安装时会**接管**宿主里已有的条目（`MEMOBUDGET-ADOPT`）：热重载给新实例一个空账本，上一次实例的条目否则再也不会被淘汰。实测 `entries=6 used=980MB evicted=4 after=359MB`。
 ## 利用消息窗口收敛解决热开膨胀
@@ -132,7 +146,8 @@ zstd 帧带 checksum、可独立解码，帧边界能用纯结构扫描定位。
 | 冷读分段 | `PROFILE` | 读文件 / 解压+parse / 校验+冻结 |
 | GC 归因 | `GCS` | 卡顿是否由 GC 引起 |
 | 单飞合并 | `LOAD-FLIGHT lead` / `LOAD-FLIGHT join` | 该会话解了几次、几路在等 |
-| 解码缓存 | `MEMO-MISS` / `MEMO-SKIP-OVERSIZE` / `MEMOBUDGET-ADOPT` / `MEMOBUDGET-PRESSURE` | 谁解了多大、哪些被拒绝、接管了多少旧条目 |
+| 解码缓存 | `MEMO-MISS` / `MEMOBUDGET-ADOPT` / `MEMOBUDGET-PRESSURE` | 谁解了多大（含 events 数）、接管了多少旧条目 |
+| 空闲释放 | `MEMOBUDGET-IDLE-SWEEP` | 空闲多久后释放、释放了几条多少 MB |
 | 强制回收 | `HEAPGUARD-ARMED` / `HEAPGUARD gc` / `HEAPGUARD reset` | 回收前后、耗时、冷却与退避 |
 
 `PROFILE` 通过替换 `readStoredLog` / `decodeStoredLog` / `readZstdPrefix` 得到分段：
@@ -151,15 +166,20 @@ validate+freeze = decode − unzip+parse
   name: dsh-session-firstpaint
   config:
     maxMessages: 80              # 冷开与热开共用的消息上限
-    memoBudgetMb: 500            # 解码缓存字节预算
+    turnWindow: 3                # 首屏窗口轮数（0 = 按消息数硬截）
+    turnMinMessages: 20          # 不足就再多吃一轮的阈值
+    turnMaxTurns: 4              # 最多吃到的轮数
+    memoBudgetMb: 500            # 解码缓存字节预算（另有条数上限 3、空闲 30s 释放）
+    memoHeapHighWaterMb: 3000    # 堆压力高水位
     heapGuardMb: 2800            # 超过就强制一次全量 GC
     heapGuardCooldownMs: 3000    # 两次强制 GC 的最小间隔
     heapGuardIntervalMs: 1500    # 堆检查周期
-    memoHeapHighWaterMb: 3000    # 堆压力高水位
     historyPageEvents: 300       # 翻页统计阈值
+    historyTurnMinMessages: 1    # 翻页请求里的 turnWindow.minMessages
+    historyTrimStream: true      # 清空翻页回包里的 assistant stream
     historyRewrite: false        # 改写翻页回包（会跳页）
     prefetchMessages: 5          # 首屏预缓存消息数
-    prefetchBudgetKb: 4096       # 预缓存内存上限
+    prefetchBudgetKb: 8192       # 预缓存内存上限
     prefetchDelayMs: 30000       # 启动后延迟
     profileThresholdMs: 200      # 冷读记录阈值
     stallThresholdMs: 120        # 卡顿阈值

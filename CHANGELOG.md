@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.4.4
+
+### Reverts an accidental merge of code that 0.4.3 documented as rejected
+
+0.4.3 states, in both the commit message and this file, that `lib/load-flight.js`
+ref-counted cancellation (`waitWithRefCount`, `activeWaiters`) was **not merged**,
+because it changes abort semantics on the decode path and shipped without a
+reproducible race test.
+
+The code was merged anyway. Taking `load-flight.js` wholesale from the PR to pick
+up its `prototypeWith` extraction also pulled in the ref-counted cancellation
+that lived in the same file. The tests passed, the sync check passed, and the
+documentation disagreed with what was actually running.
+
+Found while adding caller attribution to trace a decode storm: the running
+`load-flight.js` contained `waitWithRefCount`, which the 0.4.3 notes claim it does
+not.
+
+Reverted to the `b57eedb` (0.4.2) implementation:
+
+- `slot.shared = original.call(this, persistence, sessionId, undefined)` — the
+  shared decode again runs without any caller's signal
+- per-caller cancellation goes through `raceAbort(slot.shared, signal)`, so a
+  cancelled caller stops waiting but never discards the result for the others
+
+Audited the other six rejected items at the same time; all are clean:
+
+| rejected item | file | state |
+|---|---|---|
+| ref-counted cancellation | `lib/load-flight.js` | reverted |
+| `inFlight` coalescing | `lib/query-fast.js` | absent |
+| wrapping host `coldLogMemo.get` | `lib/memo-budget.js` | absent |
+| `heap-guard` pressure-relief chain | `lib/heap-guard.js` | absent |
+| `sample.js` `.unref()` | `lib/sample.js` | absent |
+| payload measurement removal | `lib/tail-read.js` | absent |
+| `evictAll` | `lib/memo-budget.js` | absent |
+
+### Process note
+
+`git checkout <pr-ref> -- <path>` takes the whole file. When a file contains both
+an accepted refactor and a rejected behaviour change, that command silently
+merges the rejected part. The check that would have caught it — grepping the
+running source for each rejected symbol — is now part of the audit above.
 ## 0.4.3
 
 Partial merge of PR #1 (`dbb452a`). Only the bug fixes and behaviour-preserving

@@ -16,13 +16,13 @@ zstd 帧带 checksum、可独立解码，帧边界能用纯结构扫描定位。
 2. 只读文件最后 4 MB（不足则往前扩 4 倍），从尾部往前逐帧解压，凑够消息数即停；首帧完整性由结构扫描验证；
 3. 丢弃原实现那份等价 opening（同一尾部 cursor），只转发它排队中的增量事件。
 
-无预热、无后台任务、不缓存跨请求状态。
+配合空闲预热（`lib/prefetch.js`）与 `persistence.list()` 推模型缓存（`lib/query-fast.js`），冷开前尽可能做到零磁盘阻塞。
 
 ## 利用字节预算 LRU 解决会话切换重复解码
 
 宿主把解码结果缓存在 `coldLogMemo`，容量为 `COLD_LOG_MEMO_MAX_ENTRIES = 2`。两个位置在三个以上长会话间切换时互相挤出，切回来重新解码。
 
-`lib/memo-budget.js` 只替换淘汰策略：字节预算 + LRU（默认 1500 MB）。缓存值仍是宿主自己的冻结对象，驱逐只丢引用，`revision` 比对不动。插入后 `heapUsed` 超过高水位（默认 3000 MB）时回收到半预算。
+`lib/memo-budget.js` 只替换淘汰策略：字节预算 + LRU（默认 900 MB）。缓存值仍是宿主自己的冻结对象，驱逐只丢引用，`revision` 比对不动。插入后 `heapUsed` 超过高水位（默认 2600 MB）时回收到半预算。
 
 ## 利用已冻结对象解决全量深拷贝
 
@@ -50,7 +50,7 @@ zstd 帧带 checksum、可独立解码，帧边界能用纯结构扫描定位。
 
 这些解码是同步切片，尾部读被挤在后面：`EMIT firstpaint=11391ms`（同会话正常 139 ms），整次打开 38.3 s。
 
-`lib/load-flight.js` 给 `loadSource` 加单飞：按会话 id 合并，第一个调用方 decode、其余 join。共享解码**不带调用方 signal**（一个调用方取消不该带走其他人的结果），但每个调用方仍用自己的 signal 决定要不要继续等。实测三路并发合成一次：`LOAD-FLIGHT lead done=4678ms waiters=2`。
+`lib/load-flight.js` 给 `loadSource` 加单飞：按会话 id 合并，第一个调用方 decode、其余 join，并通过引用计数 `AbortController` 托管取消信号——仅当全部活跃等待者都取消时才中止底层解码。实测三路并发合成一次：`LOAD-FLIGHT lead done=4678ms waiters=2`。
 
 ## 利用进程内强制回收解决临界堆
 
@@ -70,7 +70,7 @@ zstd 帧带 checksum、可独立解码，帧边界能用纯结构扫描定位。
 
 | 维度 | 值 | 管什么 |
 |---|---|---|
-| 字节预算 | 500 MB | 留下哪些条目 |
+| 字节预算 | 900 MB | 留下哪些条目 |
 | 条数上限 | 3 | 突发——连续打开几个大会话 |
 | 空闲过期 | 30 秒 | 滞留——最近没有写入就整批释放 |
 
@@ -196,8 +196,8 @@ validate+freeze = decode − unzip+parse
     turnWindow: 3                # 首屏窗口轮数（0 = 按消息数硬截）
     turnMinMessages: 20          # 不足就再多吃一轮的阈值
     turnMaxTurns: 4              # 最多吃到的轮数
-    memoBudgetMb: 500            # 解码缓存字节预算（另有条数上限 3、空闲 30s 释放）
-    memoHeapHighWaterMb: 3000    # 堆压力高水位
+    memoBudgetMb: 900            # 解码缓存字节预算（另有条数上限 3、空闲 30s 释放）
+    memoHeapHighWaterMb: 2600    # 堆压力高水位
     heapGuardMb: 2800            # 超过就强制一次全量 GC
     heapGuardCooldownMs: 3000    # 两次强制 GC 的最小间隔
     heapGuardIntervalMs: 1500    # 堆检查周期
@@ -230,7 +230,8 @@ validate+freeze = decode − unzip+parse
 ## 自测
 
 ```sh
-node test.mjs
+npm test
+# 或分别运行：node test.mjs && node test-modules.mjs
 ```
 
 八个用例：冷会话命中、已 attach 透传、无产物退回、还原后原型恢复、子代理地址不拦截、配置传入与首屏裁剪字段、冷开记录不被热开覆盖、热开窗口收敛。测试用 `node:zlib` 现场造带 checksum 的同格式日志。

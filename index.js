@@ -53,6 +53,7 @@ export const inject = [
 const NULL_PREFETCH = {
   lookup: () => undefined,
   drop: () => {},
+  clear: () => {},
   stop: () => {},
   stats: () => ({ hits: 0, misses: 0, built: 0, entries: 0, usedBytes: 0 }),
 }
@@ -817,8 +818,8 @@ function installPatch(ctx, config, prefetch) {
       // 会抢在快照真正写上线之前跑完，用户看到的就是「几秒之后才出字」。
       let snapshot
       try {
-        // 把插件的取消信号一起传下去：尾部读内部的解压循环会检查它。
-        snapshot = await tryTailFirst(ctx, sessionId, log, config, prefetch, cancelSignal ?? signal)
+        // 把合并后的取消信号（客户端 signal + 切会话 cancelSignal）传下去。
+        snapshot = await tryTailFirst(ctx, sessionId, log, config, prefetch, merged)
       } catch (error) {
         log(`尾部读取异常，退回原实现：${String(error)}`)
         diag(`MISS tail-threw ${sessionId} ${String(error)}`)
@@ -866,10 +867,21 @@ function installPatch(ctx, config, prefetch) {
         diag(`FLUSH ${sessionId} flushWait=${Date.now() - tFlush}ms`)
         if (!startInner()) return
         try {
-          // 丢弃原实现那份等价 opening（cursor 与上面同一个尾部 seq）。
+          // 比对原实现 opening 的 cursor：若并发入口在首帧后追加了新事件，按 seq 补发增量。
           const opening = await pending
           diag(`OPENING ${sessionId} resumeWatch=${Date.now() - tEmit}ms afterEmit total=${Date.now() - tFollow}ms cursor=${opening.done === true ? 'done' : opening.value?.cursor}`)
           if (opening.done === true) return
+          const openingCursor = opening.value?.cursor
+          if (typeof openingCursor === 'number' && typeof snapshot.cursor === 'number' && openingCursor > snapshot.cursor) {
+            const records = Array.isArray(opening.value?.records) ? opening.value.records : []
+            for (const record of records) {
+              const event = record?.event ?? record
+              const seq = record?.seq ?? event?.seq
+              if (typeof seq === 'number' && seq > snapshot.cursor && event !== undefined) {
+                yield { type: 'event', event }
+              }
+            }
+          }
           // 首屏之后的完整读取是最贵的一段（秒级同步解码）。
           // 一旦被新会话取代就立刻退出，不要继续抢主线程。
           for (;;) {
@@ -1030,7 +1042,7 @@ export function apply(ctx, config) {
   // 消除 snapshotLive 的全量深拷贝：实测一次 33 MB 会话要克隆 43950 个事件，
   // 花掉 1.4～2.2 秒、多占 418 MB 堆，而这些事件本来就是 deepFreeze 过的不可变值。
   ctx.effect(
-    () => installFastLoad({ sessionQuery: ctx.sessionQuery, persistence: ctx.sessionPersistence, diag }),
+    () => installFastLoad({ sessionQuery: ctx.sessionQuery, diag }),
     'session-firstpaint: shared load',
   )
   // 消除 sessionQuery 上两处纯浪费：
@@ -1065,6 +1077,10 @@ export function apply(ctx, config) {
       highWaterMb: config?.heapGuardMb,
       cooldownMs: config?.heapGuardCooldownMs,
       intervalMs: config?.heapGuardIntervalMs,
+      onPressureRelief: () => {
+        memoBudget.evictAll?.()
+        prefetch.clear?.()
+      },
       diag,
     }),
     'session-firstpaint: heap guard',
@@ -1081,13 +1097,15 @@ export function apply(ctx, config) {
   if (config?.sample === true) {
     ctx.effect(
       () => {
+        const controller = new AbortController()
         void sampleOnce({
           diag,
           label: 'startup',
           windowMs: config?.sampleWindowMs,
           intervalUs: config?.sampleIntervalUs,
+          signal: controller.signal,
         })
-        return () => {}
+        return () => controller.abort()
       },
       'session-firstpaint: one-shot sample',
     )

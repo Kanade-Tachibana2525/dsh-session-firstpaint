@@ -230,12 +230,12 @@ try {
     }
     const proto = RecordingController.prototype
     const controller = new RecordingController()
-    let cleaner
+    const cleaners = []
     const ctx = {
       logger: { info: () => {}, warn: () => {} },
       sessions: { get: () => ({ id: 'live' }) },
       sessionPersistence: { stat: async () => undefined },
-      effect: (fn) => { cleaner = fn() },
+      effect: (fn) => { cleaners.push(fn()) },
       get sessionController() { return controller },
     }
     apply(ctx, { maxMessages: 60 })
@@ -254,7 +254,7 @@ try {
     check('turnWindow.minMessages 也去掉', seen[0]?.minMessages, undefined)
     check('原始请求对象未被修改', clientRequest.maxMessages, 500)
     check('原始请求的 turnWindow 未被修改', clientRequest.turnWindow.minTurns, 2)
-    cleaner?.()
+    for (const c of cleaners) c?.()
 
     // 已经是小窗口时不重复包装
     const seen2 = []
@@ -265,18 +265,18 @@ try {
       }
     }
     const c2 = new SmallController()
-    let cleaner2
+    const cleaners2 = []
     const ctx2 = {
       logger: { info: () => {}, warn: () => {} },
       sessions: { get: () => ({ id: 'live' }) },
       sessionPersistence: { stat: async () => undefined },
-      effect: (fn) => { cleaner2 = fn() },
+      effect: (fn) => { cleaners2.push(fn()) },
       get sessionController() { return c2 },
     }
     apply(ctx2, { maxMessages: 60 })
     for await (const _ of c2.follow({ address: { kind: 'session', sessionId: 'w' }, maxMessages: 40 }, new AbortController().signal)) { /* 消费完 */ }
     check('已小于上限时不改动', seen2[0], 40)
-    cleaner2?.()
+    for (const c of cleaners2) c?.()
 
     // 未指定 maxMessages 时按客户端 500 处理
     const seen3 = []
@@ -287,18 +287,18 @@ try {
       }
     }
     const c3 = new DefaultController()
-    let cleaner3
+    const cleaners3 = []
     const ctx3 = {
       logger: { info: () => {}, warn: () => {} },
       sessions: { get: () => ({ id: 'live' }) },
       sessionPersistence: { stat: async () => undefined },
-      effect: (fn) => { cleaner3 = fn() },
+      effect: (fn) => { cleaners3.push(fn()) },
       get sessionController() { return c3 },
     }
     apply(ctx3, { maxMessages: 60 })
     for await (const _ of c3.follow({ address: { kind: 'session', sessionId: 'w' } }, new AbortController().signal)) { /* 消费完 */ }
     check('未指定时按 500 收窄到 60', seen3[0], 60)
-    cleaner3?.()
+    for (const c of cleaners3) c?.()
   }
 } finally {
   rmSync(dir, { recursive: true, force: true })

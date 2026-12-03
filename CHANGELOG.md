@@ -1,5 +1,86 @@
 # Changelog
 
+## 0.4.3
+
+Partial merge of PR #1 (`dbb452a`). Only the bug fixes and behaviour-preserving
+cleanups; every optimization that changed semantics or cost a diagnostic was
+rejected.
+
+### Bug fixes
+
+- **`markClean` could move the generation backwards.** A late stale computation
+  acknowledging an older generation wiped a newer dirty state, so the cache
+  returned a stale list. Guarded with `seen <= cleanGeneration`.
+- **A watcher error did not stop the cache.** The handler set
+  `cleanGeneration = -1` but `isDirty()` read `generation !== cleanGeneration`,
+  so a later `markClean` could still flatten it. The handler now sets
+  `closed = true` (which `isDirty()` already treats as permanently dirty) and
+  closes the watcher.
+- **Cache hits returned the cached array by reference.** `listSessions` clones
+  and sorts its input, so a caller mutating in place corrupted the cache. Hits
+  now return `cached.slice()`.
+- **`memo-budget` had no hot-reload guard.** A reload stacked
+  `new wrapper → old wrapper → original`, freezing the previous instance's
+  ledger so `usedBytes` stayed low and the budget stopped working. Added the
+  `PATCHED` symbol and the detach-before-install step the other modules have.
+- **A short tail window returned an incomplete page.** When the tail slice held
+  fewer turns or messages than requested, `collectWindow` used to return what it
+  had, so the outer 4× expansion never ran and first paint could show a single
+  turn. It now returns `undefined` to request a wider window.
+- **Cache replacement could be overwritten by a stale computation.** Added
+  `cachedGeneration` so only a forward generation replaces the cached list.
+
+### Refactor (verified as behaviour-preserving)
+
+`lib/utils.js` collects `prototypeWith`, `isDeeplyFrozen`, `isEventFrozen` and
+`resolveDshSession`, which had drifted into four separate copies.
+
+`isEventFrozen` is *not* a pure move: it additionally requires `event.data` to be
+frozen. That is a tightening, not a behaviour change — the host's
+`freezeStoredEvent` walks the whole graph with an explicit stack, so `data` is
+always frozen on this path. Verified against the host source before merging.
+
+### Accepted optimizations
+
+- `collectWindow` builds `chunks.push(events)` then one `reverse().flat()`
+  instead of `[...events, ...collected]`, which rebuilt the whole array per
+  frame (O(frames × events)). Same resulting order.
+- `scanZstdFrames` skips RFC 8878 skippable frames (`0x184D2A50..0x184D2A5F`)
+  instead of throwing "frame header corrupt". Not observed in this host's logs,
+  but the format allows them.
+- `prefetch` default budget 4 MB → 8 MB (the profile already sets 8192 KB).
+- `prefetch` gains `clear()` for heap-pressure release; no caller yet.
+
+### Rejected
+
+- **`sample.js` adding `unref()` to the sampling timer.** The existing comment
+  records why it must stay a strong timer: without it the sample never ends and
+  the profiler is never stopped, which was a root cause of a previous hang. The
+  PR reintroduces it, so it was not taken.
+- **Dropping the payload byte measurement** in favour of a
+  `DSH_FIRSTPAINT_DEBUG` opt-in. `rawKB`/`trimmedKB` is the only metric for how
+  much first-paint trimming actually saves, and it has been the evidence behind
+  several sizing decisions. Two `JSON.stringify` passes over a few hundred
+  events costs far less than losing it. Reverted to always measuring.
+- **`query-fast` in-flight coalescing of `list()`.** It changes cancellation
+  semantics (a shared computation cannot honour any one caller's signal) and
+  needs the new `cachedGeneration` machinery. The generation guard was kept; the
+  coalescing was not.
+- **Wrapping the host's `coldLogMemo.get`** to turn the idle sweep into a sliding
+  expiry. That installs an own property on a host-owned Map and depends on
+  `delete` to restore it; a failed unload leaves the host object modified.
+- `test-modules.mjs` — its cases assert the unmerged behaviour above, so it was
+  dropped rather than leaving permanently red checks.
+
+### Verification
+
+| check | result |
+|---|---|
+| 12 modules load | pass |
+| `test.mjs` | pass |
+| memo regression (incl. double-install HMR) | 11/11 |
+| list membership regression (incl. cache pollution) | 5/5 |
+| list generation/race regression | 6/6 |
 ## 0.4.2
 
 ### `persistence.list` — replace the TTL with a push-model membership cache

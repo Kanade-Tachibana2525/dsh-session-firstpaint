@@ -1077,6 +1077,7 @@ export function apply(ctx, config) {
     () => installLoadFlight({ sessionQuery: ctx.sessionQuery, diag }),
     'session-firstpaint: load flight',
   )
+
   // 一次性采样：默认 30 s 后自动停，全程只采一次、只停一次。
   if (config?.sample === true) {
     ctx.effect(

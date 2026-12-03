@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.4.5
+
+### Removes the projection fast path — it broke subagent loading
+
+A path that skipped the full decode when only projections were needed, since
+`listChildren` reads nothing but `projections.values.subagentCatalog`. Measured
+justification was strong: 198 subagent child sessions all had `subagentCatalog`
+in the projection cache, and decoding them all costs about 840 MB of heap for a
+few dozen catalogue rows.
+
+The implementation replaced `SessionObservationReader.read()` wholesale. That
+method is the single entry point behind `observeSession`, shared by 13 call
+sites. Unit tests covered the `listChildren` path (8/8) but not the rest.
+
+On the live profile: **opening a session reported "无法加载子智能体" for part of
+the subagent list**, and the plugin logged no violations — the failure was
+inside a blind spot, not a path the allowlist covered.
+
+Most likely cause: `subagentCatalog` is not among the wire-visible projections
+that `viewCheckpoint` exposes (`hydrate()` skips registrations with
+`def.wire === undefined`), so the returned `projections` had no such key at all.
+
+Removed outright — module, import and mount — rather than left disabled, so it
+cannot be re-enabled by accident. Recorded as rule 3 of MERGE-POLICY.md: do not
+replace a host's single-entry method; if it must be replaced, enumerate every
+caller and verify every field they read.
+
+### Also removed: diagnostic caller capture in `load-flight`
+
+The `LOAD-FLIGHT who` line (stack capture at `loadSource` entry, capped at 400
+leads) was added to identify what was driving the decode bursts. It did its job
+well enough to show the bursts coincide with user-driven session switching
+(`WARM-BURST switches=1`), not background polling. With the projection path gone
+there is no consumer for it, so it was removed to keep the hot path clean.
+
+### State after this release
+
+| item | state |
+|---|---|
+| ref-counted cancellation | reverted in 0.4.4 |
+| projection fast path | removed |
+| all six other rejected PR items | absent (audited) |
+| modules | 12, all load |
+| `test.mjs` | passes |
 ## 0.4.4
 
 ### Reverts an accidental merge of code that 0.4.3 documented as rejected

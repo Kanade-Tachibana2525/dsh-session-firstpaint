@@ -1,5 +1,79 @@
 # Changelog
 
+## 0.4.4
+
+### `lib/catalog-fast.js` — subagent catalogue reads stop decoding the parent log
+
+`dsh-subagent`'s `listChildren` does exactly one thing:
+
+    const parent = await query.observeSession(parentSessionId, { signal })
+    const entries = parent.projections?.values.subagentCatalog
+
+It reads `projections` and never touches `events`. But `observeSession` goes through
+`acquire()` → `loadSource()` (full decode) → `sessions.prepare(seed)` → fold the
+projections. And `listDescendants` calls `readChildren(entry.id)` for **every**
+descendant, so a 254-child tree costs 254 full decodes.
+
+Measured on `6e78a916` (43.5 MB compressed, 82,444 lines, 156 MB decompressed):
+
+| | per call |
+|---|---|
+| zstd decompress | 3.6 s |
+| JSON.parse all lines | 1.6 s |
+| peak heap | **+342 MB** |
+| events actually needed (`subagent/catalog`) | **240 of 82,444 lines = 0.291%** |
+
+The projection cache already holds the folded result
+(`session_projcache/sessions/<id>.json`, `record.rows.subagentCatalog.val`, a
+`chunkedList` of 64-entry chunks). Verified by replaying the folder independently:
+240 entries computed, 240 in cache, **240/240 identical**.
+
+The patch wraps `SessionQueryEngine.prototype.observeSession` and returns a
+projection-only observation when the caller is `listChildren`. Everything else goes
+straight to the original.
+
+### Why this injection point, after two failures
+
+| attempt | injection point | why it failed |
+|---|---|---|
+| 1 | `SessionObservationReader.read()` | 13 shared call sites, shipped without verifying them |
+| 2 | exported `listChildren` function | ESM namespace is read-only, and same-file callers use lexical binding |
+| **3** | **`prototype.observeSession`** | all 10 host call sites use `ctx.sessionQuery.observeSession(...)` — property access, so a prototype swap takes effect |
+
+Caller detection uses the stack, and the stack is not the obvious one: cordis wraps
+service methods in a `Proxy` whose `apply` trap runs `Reflect.apply`, so the caller
+frame sits below `at Object.apply (cordis/lib/index.js:122)`. Capturing only the
+first few frames shows just the proxy; the real caller appears around frame 3.
+
+The allowlist matches either of the host's two equivalent `listChildren`
+implementations (`dsh-subagent/lib/index.js` is the one that actually runs) and
+rejects the 23 unrelated calls seen during a session, including
+`HistoryController.usingObservation` → `WebController.follow`.
+
+### Two bugs found by the failure data
+
+- **Filename assumption.** The cache file is named after the session id verbatim
+  (`<table>/<key>.json` from storage-domain). DSH session ids come in two forms —
+  `0048592f-…` (1,888 files) and `session-0045f28f-…` (184 files) — so hardcoding
+  `session-${id}` missed 93% of them. Both forms are tried now.
+- **Allowlist matched the wrong module.** The first version only matched
+  `list-children.js`, but the runtime uses the copy inlined in `index.js`, so the
+  path never matched. Matching now keys on `at listChildren` plus the package.
+
+### Live result
+
+`CATFAST hits=337 pass=23 noFile=0 shape=0 err=0` after expanding a subagent list —
+337 cache hits, zero errors, zero unreadable files. The 23 passes are the
+non-`listChildren` calls, which behave exactly as before.
+
+### Safety
+
+- `row.ver !== 6` (the host's `stateVersion`) is rejected, as is a missing row, an
+  empty `head`, and any read/parse error — each falls back to the original.
+- The returned observation carries `projections` only; reading `.events` throws
+  rather than pretending to be empty. Callers outside the allowlist never receive
+  it.
+- `retain()` and `[Symbol.dispose]` are present with host-compatible names.
 ## 0.4.3
 
 Partial merge of PR #1 (`dbb452a`). Only the bug fixes and behaviour-preserving

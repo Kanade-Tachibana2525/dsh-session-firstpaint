@@ -33,6 +33,7 @@ import { installHistoryCap } from './lib/history-cap.js'
 import { installMemoBudget, MEMO_BUDGET_DEFAULTS } from './lib/memo-budget.js'
 import { installHeapGuard } from './lib/heap-guard.js'
 import { installLoadFlight } from './lib/load-flight.js'
+import { installCatalogFastPath } from './lib/catalog-fast.js'
 
 export const name = 'session-firstpaint'
 
@@ -1076,6 +1077,14 @@ export function apply(ctx, config) {
   ctx.effect(
     () => installLoadFlight({ sessionQuery: ctx.sessionQuery, diag }),
     'session-firstpaint: load flight',
+  )
+  // 子智能体目录快捷路径：`listChildren` 只读 `subagentCatalog`，却会整份解码父会话。
+  // `listDescendants` 对每个后代都要 observe 一次，实测 240 个后代 = 240 次完整解码
+  // （43.5 MB 文件、82,444 行、峰值堆 +342 MB），而需要的 catalog 事件只有 240 条。
+  // 磁盘投影缓存里已有折叠好的结果，命中即返回；非 list-children 调用方一律走原实现。
+  ctx.effect(
+    () => installCatalogFastPath({ sessionQuery: ctx.sessionQuery, diag }),
+    'session-firstpaint: catalog fast path',
   )
   // 一次性采样：默认 30 s 后自动停，全程只采一次、只停一次。
   if (config?.sample === true) {

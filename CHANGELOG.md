@@ -1,5 +1,70 @@
 # Changelog
 
+## 0.5.4 (unreleased)
+
+`fast-load` now logs which event types were cloned:
+`FASTLOAD-CLONE id=… cloned=N by step/start:… assistant/message:…`. Only emitted
+when `cloned > 0`, so the clean path costs nothing.
+
+This is a diagnostic, not a fix. It exists because both freeze bugs above were
+found the same way: `cloned` refused to reach zero and the aggregate line said
+nothing about why. The breakdown showed whole sessions un-frozen in one shot
+(43,189 and 99,430 events, every type), which pointed at "decoded before the fix
+landed" rather than "one event type missed".
+
+Verified clean: five sessions decoded after 0.5.3 load (759b2019, 2a077d04,
+67aa8cad, 86cab85f, 7cfcd6b0) never appear in `FASTLOAD-CLONE`. The only two
+ids that still do are sessions decoded during the first 68 seconds of the
+process, before the fix was loaded; their counts are byte-identical on every
+occurrence (43,189 and 99,430), so they are the same stale objects being
+re-cloned, not an ongoing leak.
+
+## 0.5.3
+
+`lib/surface-body.js` had its own `freezeEvent` that stopped at the block level.
+It froze `event`, `data`, `message`, the `content` array and each block, but not
+objects nested inside a block -- a `tool-call`'s `arguments`, an `image`'s
+`source`. `fast-load` decides per event with `Object.isFrozen`, so every event
+refilled from disk still took the `structuredClone` branch, and refilled events
+are most of a slimmed session's surface nodes.
+
+Measured after 0.5.2 was loaded: `cloned=198860`, `215945`, `414805` on
+successive minutes while `shared` stayed in the thousands, i.e. the earlier fix
+had not reached this path at all.
+
+Now uses `freezeStoredEvent` from `lib/utils.js`, the same iterative
+host-equivalent helper that `slim-memo` uses. Verified on c6fe563f:
+`snapshotEvents()` returns 100,269 events, all 100,269 frozen, zero unfrozen.
+`deriveMessages` still yields 1,209 messages with zero empty bodies.
+
+## 0.5.2
+
+`slimEvents` builds new objects, so its result is never frozen. `slim-memo`
+froze only the outer array, but that is not what the consumer checks:
+
+```js
+if (Object.isFrozen(event)) { shared += 1; mapped.push(event) }
+else { cloned += 1; mapped.push(structuredClone(event)) }
+```
+
+The check is per event, so every slimmed event took the clone branch. Measured
+on the live profile (c6fe563f): `shared=7756 cloned=766844`. Those 766,844
+`structuredClone` copies drove the heap from 2,085 MB to 2,375 MB in five seconds
+and GC dropped it back to 763 MB -- the spike was garbage, not residency, but it
+more than ate the 302 MB of residency the slimming had just saved.
+
+`lib/utils.js` gains `freezeStoredEvent` / `freezeStoredEvents`, copied in shape
+from the host's own `freezeStoredEvent` (iterative pending stack, not recursion,
+so deep tool arguments cannot blow the stack). `slim-memo` deep-freezes before
+handing the events to `coldLogMemo`.
+
+Measured on c6fe563f with 100,191 events:
+
+| | shared | cloned |
+|---|---|---|
+| array frozen only | 0 | 100,191 |
+| deep frozen | 100,191 | 0 |
+
 ## 0.5.1
 
 Two crashes that both took down history loading for a whole session, both mine,

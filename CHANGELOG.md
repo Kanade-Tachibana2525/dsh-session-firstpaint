@@ -1,5 +1,96 @@
 # Changelog
 
+## 0.5.1
+
+Two crashes that both took down history loading for a whole session, both mine,
+both on the same code path, and the second one was my own "fix" for the first.
+
+Symptom, identical both times: open the session, it works; send a message and it
+returns 400; switch away and back and the history fails to load.
+
+### `lib/surface-body.js` — refill multi-block emptied messages (400)
+
+`slim-events.js` clears prose per block: it empties `text`/`reasoning` in place
+and keeps `image`/`tool-call` blocks untouched. A message with three text blocks
+therefore becomes `[{text:''},{text:''},{text:''}]` -- three empty blocks, not
+one.
+
+`mayNeedBody` still tested the single-block shape from before that change:
+
+```js
+return content.length === 1 && content[0].text === ''
+```
+
+Multi-block emptied messages were judged "has body", never refilled, and reached
+the request body with empty text:
+
+```
+400: [code=empty_message_content] param=messages[1].content
+```
+
+On c6fe563f (99,709 events) 592 surface nodes were emptied; the old predicate
+caught 587 and missed 5, and `messages[1]` was one of the 5.
+
+The test is now inverted: a message needs a body only when **every** block is
+`text`/`reasoning` with empty text. Any `image`/`tool-call`/unknown block, or any
+non-empty text, means nothing was cleared. `content.length === 0` still returns
+false so `dsh-mnemon` `memory-snapshot-retired` events keep being dropped by
+`deriveEventMessage` instead of being revived into empty messages.
+
+### `lib/slim-events.js` — clear fields to `[]`, do not delete the key
+
+This is the "switch away and back and loading fails" half:
+
+```
+failed to project session "session-c6fe563f-…":
+Cannot read properties of undefined (reading 'find')
+```
+
+The 0.5.0 tree had `keep[field] = undefined`. I changed it to
+`delete keep[field]` and argued in the comment that "attribute absent is
+equivalent to never having had the attribute". That argument is wrong.
+Consumers need the array itself and never check key existence:
+
+```js
+function isPendingResult(content) {
+  const text = content.find((block) => block.type === 'text')
+}
+```
+
+Both forms leave `content` as `undefined`. Both crash on this line. Switching one
+to the other did not fix anything; it only made the code look fixed.
+
+An array field is now cleared to `[]`, keeping its type: `.find()` returns
+undefined and `.length` is 0, which is what these consumers already handle.
+
+`tool/ptc-dispatch.content` is not cleared wholesale either. `dsh-user-questions:240`
+parses `{pending:true}` out of `ask_user_question`'s content to decide whether a
+question is still open; clearing it drops the question from `active`. So
+`ask_user_question` keeps its content -- 109 events across all 2231 sessions,
+1.8 KB in the largest one -- while every other dispatch still clears (13.49 MB in
+that same session).
+
+`web/deepseek-search-llm-request.body` is no longer slimmed at all: nothing in
+memory reads it, and one 99,709-event session has 12 such events totalling
+0.01 MB of body. It was the only place touching nested structure for no gain.
+
+### Verification
+
+| Check | Result |
+|---|---|
+| `isPendingResult` on c6fe563f, old `delete` form | crashes **5/5** |
+| `isPendingResult` on c6fe563f, new `[]` form | crashes **0/5** |
+| `tool/ptc-dispatch` content not an array, all 2231 sessions | **0 / 224,754** |
+| `mayNeedBody` unit cases | **8/8** |
+| Host `deriveMessages` empty-body messages after refill | **0** on 5 large sessions |
+| Host `userQuestionProjectionDefinition` view, raw vs slim | identical |
+| `test.mjs` | passes |
+
+Both releases exist because I changed one side of a contract and did not check
+the side that reads it. The 0.5.0 comment claiming `delete` was safe was written
+without running the consumer; the number in it ("实测 dsh-user-questions:124")
+described the symptom, not the fix.
+
 ## 0.5.0
 
 Slims what `coldLogMemo` holds so a large session stops costing 400 MB, then puts the message bodies back where the host actually reads them. Peak-heap on the same workload went from **409.5 MB to 27.1 MB** (measured isolated, 63.6 MB / 73,186-event session). Four bugs found on the live machine along the way, two of them mine.

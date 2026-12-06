@@ -216,6 +216,12 @@ validate+freeze = decode − unzip+parse
     sampleIntervalUs: 10000
 ```
 
+## 合并策略
+
+本仓库明确拒绝哪些改动、判定依据、以及第三方 PR 的审查要求，见 [MERGE-POLICY.md](MERGE-POLICY.md)。
+
+要点：只动插件不动宿主；不重新引入已知故障模式；不为了微小性能移除诊断度量；影响面大的行为变更必须单独提案并附竞态测试。
+
 ## 停用与还原
 
 ```yaml

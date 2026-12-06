@@ -2,3 +2,15 @@ node_modules/
 *.log
 .DS_Store
 Thumbs.db
+
+# 备份文件不提交
+*.bak-*
+*.bak
+# 未接入的储备模块（死代码，不发布）
+lib/base-seq.js
+lib/checkpoint-scheduler.js
+lib/checkpoint.js
+lib/lazy-decode.js
+lib/lazy-session.js
+lib/release-holders.js
+lib/scan-index.js

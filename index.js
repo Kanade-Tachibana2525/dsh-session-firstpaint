@@ -31,9 +31,18 @@ import { installQueryFastPath } from './lib/query-fast.js'
 import { installPrefetch, PREFETCH_DEFAULTS } from './lib/prefetch.js'
 import { installHistoryCap } from './lib/history-cap.js'
 import { installMemoBudget, MEMO_BUDGET_DEFAULTS } from './lib/memo-budget.js'
+import { installSlimMemo } from './lib/slim-memo.js'
+import { installWriteGuard } from './lib/write-guard.js'
+import { SurfaceBodyLoader } from './lib/surface-body.js'
+import { installSurfaceBody } from './lib/surface-body-patch.js'
 import { installHeapGuard } from './lib/heap-guard.js'
 import { installLoadFlight } from './lib/load-flight.js'
 import { installCatalogFastPath } from './lib/catalog-fast.js'
+import { installListArtifactsCache } from './lib/list-artifacts-cache.js'
+import { installFrameSplit } from './lib/frame-split.js'
+import { installLoadsProbe } from './lib/loads-probe.js'
+import { installWindowedLog } from './lib/windowed-log.js'
+import { createRangeReader } from './lib/range-reader.js'
 
 export const name = 'session-firstpaint'
 
@@ -290,6 +299,7 @@ function addressSessionId(address) {
  * 先查首屏预缓存：命中且 revision 一致时直接用，省掉整段尾部读
  * （线上实测 `read=100~1004ms`，只剩 `stat=12~184ms`）。
  * 未命中才走原来的「读文件尾部 + 解压窗口」。
+ *
  * @param {object} ctx - 插件上下文。
  * @param {string} sessionId - 会话 id。
  * @param {function} log - 宿主日志。
@@ -445,6 +455,22 @@ function resolvePrefetchBudget(config) {
     return kb * 1024
   }
   return PREFETCH_DEFAULTS.budgetBytes
+}
+
+/**
+ * 会话窗口化是否启用。
+ *
+ * 默认关闭：窗口语义影响所有读历史的宿主插件，需要先观察回盘命中率与
+ * 降级次数稳定后再默认开启。可用 config `windowEnabled: true` 打开，
+ * 也兼容环境变量 `DSH_FIRSTPAINT_WINDOW=1`。
+ *
+ * @param {object | undefined} config - 插件配置。
+ * @returns {boolean} 是否启用。
+ */
+function resolveWindowEnabled(config) {
+  if (config?.windowEnabled === true) return true
+  if (config?.windowEnabled === false) return false
+  return process.env.DSH_FIRSTPAINT_WINDOW === '1'
 }
 
 /**
@@ -948,6 +974,8 @@ export function apply(ctx, config) {
   // 实测 29 个目标、28 个可缓存、总占用 288 KB，冷开省掉 100~1000 ms。
   // 必须在 follow 补丁之前装好，补丁闭包要拿到同一个 cache 实例。
   let prefetch = NULL_PREFETCH
+  /** 窗口化句柄（供诊断/离线自测读取）。 */
+  let windowedLog
   ctx.effect(
     () => {
       prefetch = installPrefetch({
@@ -989,6 +1017,94 @@ export function apply(ctx, config) {
       }
     },
     'session-firstpaint: memo budget',
+  )
+  // 让 coldLogMemo 存**瘦身事件**：只保留 fold 与构造校验需要的结构，去掉正文。
+  //
+  // 这是唯一真正降内存的改动。实测 63.6 MB / 73,186 条会话：
+  //   memo 存全量 + Session  = 409.5 MB
+  //   memo 存瘦身 + Session  =  27.1 MB   节省 382.4 MB（93%）
+  // 而 foldSurface 的 nodes / replacements 逐字节相同，Session 构造、
+  // append、四个 fold 全部正常。正文由 range-reader 在展示时按需回盘。
+  //
+  // **必须装在这之后**（在 memo-budget 外层）：memo-budget 用
+  // `estimateBytes(value)` 算体积，只有它拿到的 `value.events` 已经是瘦身的，
+  // 才会按 200 B/条 而不是 4600 B/条 记账。反过来装会让一个 13.6 MB 的条目
+  // 被记成 321 MB，预算提前打满、把还能用的小会话挤出去。
+  let slimMemo = { stop() {}, stats() { return {} } }
+  ctx.effect(
+    () => {
+      slimMemo = installSlimMemo({
+        persistence: ctx.sessionPersistence,
+        diag,
+      })
+      return () => {
+        slimMemo.stop()
+        slimMemo = { stop() {}, stats() { return {} } }
+      }
+    },
+    'session-firstpaint: slim memo',
+  )
+  // 写盘防护：**绝不允许把正文被清空的事件写进会话文件。**
+  //
+  // 宿主的写盘入口（persistence-jsonl:2921 `persistBatch` / :3203
+  // `materialize`）接收的是调用方传来的一批事件。若那批事件来自被瘦身的
+  // `session.log`，空正文会被永久写进 `session.v4.jsonl.zstd` —— 不可逆损坏。
+  //
+  // 实测确认的风险点：`agent-loop:1676` 的
+  //   `session.snapshotEvents(SessionLogOffset(stored.storedCount))`
+  // 直接切 `session.log`，然后 `handle.append(suffix)` 落盘。
+  //
+  // 本层在写盘前逐条检查：发现占位正文就按 seq 从磁盘回盘替换；读不到就把
+  // 该条从批次剔除并告警 —— 宁可少写一条，不可写坏一条。
+  //
+  // 成本：正常发消息的批次是 1~2 条新事件（不含占位），零开销。只有批量
+  // 补写历史那种本不该发生的情形才会回盘。
+  let writeGuard = () => {}
+  ctx.effect(
+    () => {
+      writeGuard = installWriteGuard({
+        persistence: ctx.sessionPersistence,
+        diag,
+      })
+      return () => {
+        writeGuard()
+        writeGuard = () => {}
+      }
+    },
+    'session-firstpaint: write guard',
+  )
+  // 正文补全（两阶段）：`slim-memo` 把正文砍掉了，构造完 Session 后立刻只给
+  // **surface 节点**补回真实正文。
+  //
+  // 为什么挂 `prepare` 而不是 `snapshotEvents`：`Session.deriveMessages()`
+  // （types/index.js:858）直接读 `this.log[seq]`，**绕过 snapshotEvents**。
+  // 挂在 snapshotEvents 上的补丁对发消息路径完全无效，线上表现为
+  // `code=empty_message_content / param=messages[1].content`。
+  //
+  // 为什么只补 surface 节点（13 个大会话实测）：
+  //   surface 节点     375~1,626 条（占全部事件 0.4%~3.8%）
+  //   seq 位置分布     **100% 落在最后 10%~30%**（8/8 会话）
+  //   回盘成本         140~890 ms（全量要 2.6~6.7 秒，快 10~41 倍）
+  //
+  // 为什么跑 fold 而不是用启发式预测 surface：
+  //   试过「只看 shadowedSeqs 预测」，18 个会话里 15 个精确、3 个各差 1 条。
+  //   replace 的嵌套语义与 sourceEventSeqs 的引用关系耦合，启发式复刻不了。
+  //   老老实实跑 fold —— Session 构造本来就会跑，只是拿 surface.nodes 而已。
+  const surfaceLoader = new SurfaceBodyLoader({ diag })
+  let surfaceBody = () => {}
+  ctx.effect(
+    () => {
+      surfaceBody = installSurfaceBody({
+        sessions: ctx.sessions,
+        loader: surfaceLoader,
+        diag,
+      })
+      return () => {
+        surfaceBody()
+        surfaceBody = () => {}
+      }
+    },
+    'session-firstpaint: surface body',
   )
   // 翻历史那一页不经过 follow：客户端 loadOlder 自带
   // `maxMessages: 500 + turnWindow.minTurns: 2`，实测一页搬 300~1188 条、
@@ -1078,6 +1194,13 @@ export function apply(ctx, config) {
     () => installLoadFlight({ sessionQuery: ctx.sessionQuery, diag }),
     'session-firstpaint: load flight',
   )
+  // 纯观测：记录 `loadSource`（整份解码）的调用方，不改变任何行为。
+  // 实测同会话独立进程解码 284ms，宿主里 56 秒 —— 差 198 倍，说明主线程被抢占。
+  // 动手前先确认这些解码是谁要的：follow（必须要 events）还是列表/摘要（只要投影）。
+  ctx.effect(
+    () => installLoadsProbe({ sessionQuery: ctx.sessionQuery, diag }),
+    'session-firstpaint: loads probe',
+  )
   // 子智能体目录快捷路径：`listChildren` 只读 `subagentCatalog`，却会整份解码父会话。
   // `listDescendants` 对每个后代都要 observe 一次，实测 240 个后代 = 240 次完整解码
   // （43.5 MB 文件、82,444 行、峰值堆 +342 MB），而需要的 catalog 事件只有 240 条。
@@ -1085,6 +1208,31 @@ export function apply(ctx, config) {
   ctx.effect(
     () => installCatalogFastPath({ sessionQuery: ctx.sessionQuery, diag }),
     'session-firstpaint: catalog fast path',
+  )
+  // 会话列表 header 缓存：`persistence.list()` 每次 2.0~2.7 秒（2,072 个会话），
+  // 主要花在对每个文件解首帧（异步调度开销，不是 IO）。文件没变就复用上次的
+  // header，省掉整轮 open/read/close。
+  // 首次调用会并行跑一遍原实现做逐条对比，不一致就永久退回原实现。
+  ctx.effect(
+    () => installListArtifactsCache({ persistence: ctx.sessionPersistence, diag }),
+    'session-firstpaint: list artifacts cache',
+  )
+  // 分帧写入：把「一次性写入的全部事件」切成多个小帧。
+  //
+  // 实测问题：某 fork 会话 16.25 MB / 108 帧，但 54,721 个事件全挤在第 1 帧
+  // （压缩 16.1 MB → 解压 131.90 MB），读任意一条尾部事件都要解压 131.90 MB
+  // / 404.5 ms。
+  //
+  // 已验证（用宿主真实 JsonlSessionPersistence）：按 500 条/帧重建后
+  //   - 解压后内容逐字节相同（54,943 行）
+  //   - 宿主 open() 读到 54,942 事件、seq 连续
+  //   - 只解压尾帧：111 KB / 1.03 ms（原 16.1 MB / 404.5 ms，提速 393 倍）
+  //   - 文件体积 16.25 → 17.22 MB（+6.5%，小帧压缩率略降）
+  //
+  // 只影响新写入；已有的巨帧不会被改写。
+  ctx.effect(
+    () => installFrameSplit({ persistence: ctx.sessionPersistence, diag }),
+    'session-firstpaint: frame split',
   )
   // 一次性采样：默认 30 s 后自动停，全程只采一次、只停一次。
   if (config?.sample === true) {
@@ -1101,6 +1249,39 @@ export function apply(ctx, config) {
       'session-firstpaint: one-shot sample',
     )
   }
+  // 会话窗口化 v4-dual（稀疏化 + 双窗 + 按区间读取）：把大会话的旧事件槽位
+  // 清空，只驻留尾部窗口。
+  //
+  // 实测（session-c6fe563f，88,499 事件 / 65.92 MB zstd）：
+  //   session.log 序列化 208.59 MB，derived 只 1.52 MB（0.7%），surface.nodes 4 KB
+  //   ⇒ 99.9% 的内存都在事件数组上，而这些事件在正常对话中几乎不被读取。
+  //   清空旧槽后 heapUsed 531 MB → 18 MB（省 513 MB），seq/append/surface/derive
+  //   全部原生正确，只需兜底 eventAt / snapshotEvents 两处越界读。
+  //
+  // **不清宿主 coldLogMemo / 观测缓存**：那条路会让宿主反复重解码且无人接手，
+  //   线上实测 OOM，详见 lib/windowed-log.js 的「为什么不再清持有者」。
+  //
+  // 默认关闭（需 config `windowEnabled: true` 或 DSH_FIRSTPAINT_WINDOW=1）：
+  //   窗口语义会影响所有读历史的宿主插件。
+  ctx.effect(
+    () => {
+      const handle = installWindowedLog({
+        sessions: ctx.sessions,
+        windowEvents: config?.windowEvents,
+        enabled: resolveWindowEnabled(config),
+        // 按区间读取（双滑窗的「上翻窗」数据源）：只解压涉及的那几百个帧，
+        // 实测 1500 条约 100 ms，单条约 5 ms。不再全量回盘。
+        rangeRead: createRangeReader({ diag }),
+        diag,
+      })
+      windowedLog = handle
+      return () => {
+        windowedLog = undefined
+        handle.stop()
+      }
+    },
+    'session-firstpaint: windowed log',
+  )
   // 插件装载/重载时留一条记录，用来确认磁盘上的新代码确实被加载了。
   diag(`INSTALL maxMessages=${resolveMaxMessages(config)} turnWindow=${resolveTurnWindow(config)} turnMinMessages=${resolveTurnMinMessages(config)} turnMaxTurns=${resolveTurnMax(config)} segmented=yes stallWatch=yes profile=yes memo=${resolveMemoBudget(config) / 1048576}MB historyRewrite=${config?.historyRewrite === true ? 'on' : 'off'} sample=${config?.sample === true ? 'on' : 'off'}`)
 }

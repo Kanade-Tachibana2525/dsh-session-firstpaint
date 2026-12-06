@@ -1,5 +1,192 @@
 # Changelog
 
+## 0.5.0
+
+Slims what `coldLogMemo` holds so a large session stops costing 400 MB, then puts the message bodies back where the host actually reads them. Peak-heap on the same workload went from **409.5 MB to 27.1 MB** (measured isolated, 63.6 MB / 73,186-event session). Four bugs found on the live machine along the way, two of them mine.
+
+### `lib/slim-events.js` + `lib/slim-memo.js` — the cache holds structure, not prose
+
+The host keeps decoded sessions in `coldLogMemo` with two entries. `lib/memo-budget.js` widened that to a byte budget in 0.3.0, but the entries are the full decoded logs: 105.5 MB of JSON for one 39,000-event session, and **99% of it is `data`** while `foldSurface` needs only `type` / `seq` / `surfaceOp` / `sourceEventSeqs`.
+
+`slim-memo` wraps `memoizeStoredLog` (the host's own insert point) and swaps `stored.events` for a slimmed copy before it lands in the cache:
+
+| | events | JSON | heap |
+|---|---|---|---|
+| full | 73,186 | 195.6 MB | **409.5 MB** |
+| slim | 73,186 | 67.0 MB | **27.1 MB** |
+
+The slimmed set is byte-identical to the full one from `foldSurface`'s point of view — `nodes` and `replacements` compare equal on all three sessions tested.
+
+### The slim rule is a denylist, and that is the whole lesson
+
+The first version was an allowlist: keep the fields `foldSurface` was observed to need, drop the rest. Offline that passed every check — `nodes`, `replacements`, `derived`, `toolHistory`, `append`, all identical. On the live machine the first sent message returned:
+
+```
+{"code":"empty_message_content","param":"messages[1].content"}
+```
+
+and before that, `messages is not iterable`.
+
+`hasPromptRequest` (`dsh-api-session-controller:965`) does this:
+
+```js
+const messages = event.type === "agent/inbox/spliced" ? event.data.inserted : [event.data]
+for (const message of messages) { ... }
+```
+
+`agent/inbox/spliced.inserted` is a message array. The allowlist did not name it, so it was dropped and the loop got `undefined`.
+
+That session has **48 distinct event types**. An allowlist covering a dozen of them cannot be right, and when it is wrong the failure is a runtime crash, not a degradation. Every subsequent version copies `data` whole (`{ ...data }`) and only replaces things it can name:
+
+| dropped / replaced | why it is safe |
+|---|---|
+| `message.content` body blocks | `assertToolResultRewrite:403` nulls `content` before comparing; bodies come back through `surface-body` |
+| `assistant/message.stream`, `assistant/attempt.stream` | only feeds `firstTokenTime`; `assertAssistantSettlementShape:214` requires an array, not content |
+| `tool/ptc-dispatch.content` | rendered content, re-read on demand |
+| `web/deepseek-search-llm-request.body` | trace-panel only |
+
+Everything else survives untouched, including `agent/inbox/spliced.inserted`, `todos`, `shadowedSeqs`, `files`, `targets`.
+
+The cost of the correction is size: 6.9% of the original with the allowlist, **34–41% with the denylist**. That is the price of not crashing when the host adds a 49th event type.
+
+### Empty `content` has two contradictory meanings
+
+`deriveEventMessage` (`surface.js:94`) returns `null` for `content.length === 0` on `system` / `developer` / `assistant`, so those nodes produce no message. That cuts both ways:
+
+- Blanking an originally non-empty body makes the message vanish — measured **1,502 → 776** derived messages.
+- Padding an originally-empty body makes one appear — measured **1,508 → 1,516**.
+
+Both were hit in sequence. The rule that satisfies both: keep tool blocks if present, else pad if the body was non-empty, else leave it empty.
+
+### `lib/surface-body.js` + `lib/surface-body-patch.js` — bodies are read from `log`, not from `snapshotEvents`
+
+The first attempt at restoring bodies wrapped `Session.prototype.snapshotEvents`. That was wrong, and the 400 above is what it produced.
+
+`Session.deriveMessages()` (`types/index.js:858`) reads **`this.log[seq]` directly**:
+
+```js
+const msg = this.deriveEventMessage(this.log[seq]);
+```
+
+It never calls `snapshotEvents`. Anything wrapped there is invisible to the send path. The only safe moment is `SessionStore.prepare`, before anyone has read `derived`.
+
+Which seqs need bodies is not guessable, so `surface-body` runs the fold and reads `surface.nodes`. The measurement that made this affordable:
+
+| session | events | surface nodes | % | seq position |
+|---|---|---|---|---|
+| c6fe563f | 99,529 | 1,068 | 1.07% | **100% in the last 10–30%** |
+| 8a18bdc6 | 73,186 | 623 | 0.84% | 100% |
+| 67aa8cad | 72,247 | 1,626 | 2.24% | 100% |
+| a84d0598 | 39,846 | 680 | 1.71% | 100% |
+
+8 of 8 sessions: every surface node sits in the tail. So the read is a narrow span, not the whole file:
+
+| session | full read-back | span read-back | speed-up |
+|---|---|---|---|
+| c6fe563f | 6,673 ms | **541 ms** | 12× |
+| 8a18bdc6 | 5,874 ms | **142 ms** | 41× |
+| 67aa8cad | 4,406 ms | **326 ms** | 14× |
+| a84d0598 | 2,649 ms | **140 ms** | 19× |
+
+Measured live after the fix:
+
+```
+SURFACEBODY id=session-a84d0598 nodes=791 need=787 replaced=787 span=[37672,40223) cost=272ms
+```
+
+`replaced` equals `need`, and the span is 6.3% of the file.
+
+Replacing `log[seq]` is not enough by itself: `deriveMessages` short-circuits when `derivedNodes` already equals `nodes.length`, so it keeps serving the placeholder result. `derived`, `derivedNodes` and `derivedGeneration` all have to be reset together. Measured before and after: first message body 27 characters (placeholder) versus 13,198 (real).
+
+### Predicted surface instead of folding — 15/18, and rejected
+
+The fold is not free, so predicting `surface` from the log alone was tried: a message-type event is a surface node unless some `shadowedSeqs` or a `surfaceOp.replace` range covers it.
+
+| result | sessions |
+|---|---|
+| exact | 15 / 18 |
+| one node short | 3 / 18 |
+
+The three misses are all the same shape: a `replace` event that is itself later covered by another `replace` range but survives anyway, because it is the replacement rather than the replaced. `sourceEventSeqs` on the covering event enumerates direct sources and does not include it.
+
+The errors are in the safe direction (one extra node keeps one extra body), but a heuristic that is "usually right" against a fold that is "always right" is not worth the risk on a path that decides whether the user's messages are readable. The fold runs.
+
+### `lib/write-guard.js` — nothing with a blanked body may reach the session file
+
+This is the part that matters most: `session.v4.jsonl.zstd` is not reproducible.
+
+`persistence-jsonl:2921 persistBatch` receives whatever batch the caller hands it. `agent-loop:1676` hands it this:
+
+```js
+const suffix = session.snapshotEvents(SessionLogOffset(stored.storedCount));
+if (suffix.length > 0) await stored.handle.append(suffix);
+```
+
+That slices `session.log`. If the slice contains slimmed events, the bodies are written to disk permanently.
+
+The guard wraps `persistBatch` and `materialize`. Any event whose body is a placeholder is replaced by its real version read back from disk; anything that cannot be read back is **dropped from the batch and logged** — losing one event is recoverable, writing a blank body over a real one is not.
+
+Cost is zero on the normal path: a sent message is one or two fresh events with real bodies, so the batch is returned untouched. Measured:
+
+| case | result |
+|---|---|
+| 50 placeholder events | 0 remain, 50/50 bodies match disk |
+| clean batch | 0 ms, passed through |
+| unreadable session | 0 events written, `WRITEGUARD-DROP` logged |
+| `materialize` | same protection |
+
+One false positive, and it is inert: a real `assistant/message` at seq 17,490 has `[{type:"text",text:""}]` as its actual content. It is indistinguishable from a placeholder by shape, so the guard reads it back, finds the same empty content, and keeps it.
+
+### `lib/range-reader.js` — the frame index was never invalidated
+
+`RANGE id=6e78a916 [104434,105148) events=0 cost=0ms frames=43055` while the file held 43,396 frames.
+
+The index was built once and reused forever. Sessions grow while open, so a cached index describes a shorter file, the frame lookup misses, and the reader returns an empty array — reported as success. It now records the file size it was built against and rebuilds on a mismatch (`RANGE-REINDEX`), and warns when a non-empty request yields no events (`RANGE-EMPTY`).
+
+### `lib/memo-budget.js` — two corrections
+
+**Slim entries were billed at full size.** `estimateBytes` used a flat 4,600 B/event. A slimmed entry measures ~200 B/event, so a 13.6 MB entry was accounted as 321 MB, the budget filled early, and usable small sessions were evicted. Slim entries (`stored.slim`) now bill at 200 B/event.
+
+**The idle sweep deleted everything.** After 31 s with no new write it ran `memo.clear()`, regardless of how expensive an entry was to rebuild. With slim entries that meant a 13.6 MB session costing 5.4 s to decode was dropped 31 s after being opened:
+
+```
+MEMOBUDGET-IDLE-SWEEP idle=31s entries=1 used=11MB after=0MB
+PROFILE-OPEN ... open=5449ms decode=5448ms
+```
+
+Entries at or above 8 MB are now kept through the sweep and left to the byte budget, which still evicts them under pressure.
+
+### `lib/windowed-log.js` — `stop()` restored nothing
+
+`stop()` deliberately left the `Session.prototype` patches in place. After a hot reload the old patch — and the old `rangeRead` closure it captured — kept serving already-windowed sessions. That closure held a stale frame index, which is the `events=0` above, and it is why the `range-reader` fix appeared to do nothing for a whole session: the fixed module was loaded but never called.
+
+`stop()` now records the original `eventAt` / `snapshotEvents` descriptors and restores them, reporting `protoRestored=`.
+
+### Smaller corrections
+
+- `body-hydrate` and `body-hydrate-patch` are removed. Both were built on the `snapshotEvents` mistake described above; their comments record why the approach fails so it is not retried.
+- `lib/write-guard.js` and `lib/surface-body*.js` are new; `lib/range-reader.js`, `lib/windowed-log.js`, `lib/frame-split.js`, `lib/loads-probe.js`, `lib/list-artifacts-cache.js` and `lib/load-activity.js` were never published before this release.
+- Unreferenced modules (`base-seq`, `checkpoint`, `checkpoint-scheduler`, `lazy-decode`, `lazy-session`, `release-holders`, `scan-index`) are gitignored rather than shipped.
+
+### Verification
+
+| check | result |
+|---|---|
+| `foldSurface` nodes/replacements, full vs slim | identical, 3 sessions |
+| `derived` count and role/id sequence | identical, 3 sessions |
+| `toolHistory` | identical, 3 sessions |
+| `Session.append` seq | correct |
+| `hasPromptRequest` replay over all 48 event types | 0 failures, 1,132 unique messages, 536 receipts |
+| field-level diff, all 48 event types | 0 fields lost outside the denylist |
+| array-typed fields still arrays | pass |
+| `agent/inbox/spliced.inserted` intact | 1,108 / 1,358 / 3,346 events |
+| derived bodies vs full | 613/613, 708/708, 1,062/1,062 |
+| write guard | 50 placeholders → 0 written; clean batch 0 ms |
+| live `SURFACEBODY` | `need=787 replaced=787 cost=272ms` |
+| live write-guard warnings | 0 |
+
+Peak heap on the same 63.6 MB session: **409.5 MB → 27.1 MB**.
+
 ## 0.4.4
 
 ### `lib/catalog-fast.js` — subagent catalogue reads stop decoding the parent log

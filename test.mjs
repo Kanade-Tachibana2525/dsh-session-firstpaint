@@ -10,7 +10,9 @@ import { join } from 'node:path'
 import { constants, zstdCompressSync } from 'node:zlib'
 
 import { apply, lastColdOpen } from './index.js'
+import { installFastLoad } from './lib/fast-load.js'
 import { installHistoryCap } from './lib/history-cap.js'
+import { installQueryFastPath } from './lib/query-fast.js'
 import { createRangeReader } from './lib/range-reader.js'
 import { isSlimmedEvent, slimEvent } from './lib/slim-events.js'
 import { installSlimMemo } from './lib/slim-memo.js'
@@ -308,6 +310,7 @@ try {
     for (const c of cleaners3) c?.()
   }
 
+<<<<<<< HEAD
   console.log('用例 9：slim-events 标记不附着 Symbol 属性且跨二次瘦身保留')
   {
     const userOrig = {
@@ -523,6 +526,108 @@ try {
     }
     check('冷回退 snapshot 正文已补回', coldOut[0].records[1].event.data.content[0].text, '热未收窄正文')
     for (const c of cleanersCold) c?.()
+  }
+
+  console.log('用例 15：fast-load 在缺少 closers 时退回原实现，有 closers 时补齐闭合事件')
+  {
+    const frozenTurn = Object.freeze({ type: 'turn/start', seq: 0, time: 1, data: Object.freeze({ turn: 1 }) })
+    const syntheticEnd = { type: 'turn/end', seq: 1, time: 2, data: { turn: 1 } }
+    const headerObj = Object.freeze({ version: 4, id: 's-fast', createdAt: 1, cwd: 'G:\\x', isSeeded: false, delegationDepth: 0 })
+    const makePersistence = () => ({
+      stat: async () => ({ header: headerObj }),
+      open: async () => ({
+        header: headerObj,
+        inheritedEventCount: 0,
+        read: async () => ({ eventState: 'shared-frozen', events: [frozenTurn] }),
+        close: async () => {},
+      }),
+    })
+
+    // (a) 未注入 closers 且独立测试进程解析不到宿主包 → 退回 original，保住合成 closer
+    let origCalls = 0
+    class FallbackCorpus {
+      constructor(p) { this._persistence = p; this._ctx = { sessions: new Map() } }
+      async load() {
+        origCalls += 1
+        return { header: headerObj, inheritedEventCount: 0, events: [frozenTurn, syntheticEnd] }
+      }
+    }
+    const pA = makePersistence()
+    const cA = new FallbackCorpus(pA)
+    const stopA = installFastLoad({ sessionQuery: { _corpus: cA }, persistence: pA, diag: () => {} })
+    const resFallback = await cA.load('s-fast')
+    check('缺少 closers 时退回原实现（origCalls=1）', origCalls, 1)
+    check('退回后保留合成 closer', resFallback.events.length, 2)
+    stopA()
+
+    // (b) 注入 closers → 走快路径，共享冻结事件并附带合成 closer
+    let fastOrigCalls = 0
+    class FastCorpus {
+      constructor(p) { this._persistence = p; this._ctx = { sessions: new Map() } }
+      async load() {
+        fastOrigCalls += 1
+        return { header: headerObj, inheritedEventCount: 0, events: [] }
+      }
+    }
+    const pB = makePersistence()
+    const cB = new FastCorpus(pB)
+    const stopB = installFastLoad({
+      sessionQuery: { _corpus: cB },
+      persistence: pB,
+      diag: () => {},
+      closers: () => [syntheticEnd],
+    })
+    const resFast = await cB.load('s-fast')
+    check('closers 就绪时命中冷路径（不再退回）', fastOrigCalls, 0)
+    check('共享冻结事件且补回 synthetic closer', [resFast.events[0] === frozenTurn, resFast.events.length], [true, 2])
+    stopB()
+  }
+
+  console.log('用例 16：query-fast 防止 readSession 叠包且 15 分钟过期后恢复缓存命中')
+  {
+    const listRoot = join(dir, 'query-list-root')
+    mkdirSync(listRoot, { recursive: true })
+    let listCalls = 0
+    class FakePersistence {
+      constructor() { this.root = listRoot }
+      async list() {
+        listCalls += 1
+        return [{ header: { id: `s-${listCalls}` } }]
+      }
+    }
+    class FakeQuery {
+      async readSession() { return { session: {}, inheritedEventCount: 0, events: [] } }
+      async listSessions() { return [] }
+    }
+    const qp = new FakePersistence()
+    const qq = new FakeQuery()
+    const origReadSession = FakeQuery.prototype.readSession
+
+    const stop1 = installQueryFastPath({ sessionQuery: qq, persistence: qp, diag: () => {} })
+    const afterFirstRead = FakeQuery.prototype.readSession
+    const stop2 = installQueryFastPath({ sessionQuery: qq, persistence: qp, diag: () => {} })
+    check('readSession 重装先摘旧补丁（不叠包）', FakeQuery.prototype.readSession !== afterFirstRead, true)
+
+    const realNow = Date.now
+    let nowMs = 1_000_000
+    Date.now = () => nowMs
+    try {
+      await qp.list()
+      await qp.list()
+      check('首次命中缓存（只调 1 次原 list）', listCalls, 1)
+
+      // 超过 LIST_FINGERPRINT_MAX_AGE_MS (900_000ms) 且期间无 rename 事件
+      nowMs += 910_000
+      await qp.list()
+      await qp.list()
+      await qp.list()
+      check('15 分钟到期重算后刷新 cachedAt，后续继续命中', listCalls, 2)
+    } finally {
+      Date.now = realNow
+      stop2()
+    }
+    check('仅执行新还原函数即可直接还原到 origReadSession（无叠包）', FakeQuery.prototype.readSession === origReadSession, true)
+    stop1()
   }
 } finally {
   rmSync(dir, { recursive: true, force: true })

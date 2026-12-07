@@ -443,10 +443,22 @@ validate+freeze = decode − unzip+parse
 ## 自测
 
 ```sh
-node test.mjs
+node test.mjs     # 26 个离线用例，不进宿主
+node e2e.mjs      # 20 项真实宿主验证，需要本机装了 dsh
 ```
 
-八个用例：冷会话命中、已 attach 透传、无产物退回、还原后原型恢复、子代理地址不拦截、配置传入与首屏裁剪字段、冷开记录不被热开覆盖、热开窗口收敛。测试用 `node:zlib` 现场造带 checksum 的同格式日志。
+`test.mjs` 用 `node:zlib` 现场造带 checksum 的同格式日志，覆盖：冷会话命中、已 attach 透传、无产物退回、还原后原型恢复、子代理地址不拦截、配置传入与首屏裁剪、冷开记录、热开窗口收敛，以及 0.5.5 修的瘦身标记、导出/Fork 补正文、写盘拒写、HMR 不叠包、memo 对账、heap-guard 让路、负缓存与分帧。
+
+`e2e.mjs` 用**已安装的宿主包**起一个 Cordis Context，把 1~3 个真实大会话复制到临时目录后跑：
+
+- 瘦身事件必须通过宿主 `Reflect.ownKeys` / `isJsonValue` / `materializeAppendBatch`
+- ZIP/JSONL 导出与 Markdown 导出的正文必须完整，而 `coldLogMemo` 仍是瘦身态
+- Fork 观察到的 seed 必须能直接 `Session.create`
+- 普通 `observeSession` 仍走瘦身（不为 Fork 拖慢全量），surface 节点正文已补
+- 找不到真身时写盘必须被拒
+- 未闭合 turn 的收尾事件不能丢
+
+宿主位置按 `DSH_INSTALL_DIR` → `npm root -g` → 常见全局目录解析，找不到时打印 `SKIP` 并以 0 退出。
 
 ## 合并策略
 
@@ -462,7 +474,7 @@ node test.mjs
 
 | 风险 | 触发条件 | 防护 |
 |---|---|---|
-| 空正文被写盘 | 写盘批次来自被瘦身的 `session.log`（`agent-loop:1676` 会直接切 log 再 append） | `lib/write-guard.js` 逐条回盘替换，读不到就剔除并告警 |
+| 空正文被写盘 | 写盘批次来自被瘦身的 `session.log`（`agent-loop:1676` 会直接切 log 再 append） | `lib/write-guard.js` 逐条回盘替换，读不到就**拒写报错**（不再剔除，避免 seq 断层） |
 | 整份重压成单帧 | 修文件时把多帧合并 | 只重压受影响的帧，其余字节原样拷贝 |
 | `seq` 断号或重号 | 插删事件后没重编号 | 写入前校验 `seq === 行号-1` |
 | 帧 0 不是单行 | header 与事件混帧 | 帧 0 恒为一行 header，以 `\n` 结尾 |

@@ -564,7 +564,7 @@ try {
       }),
     })
 
-    // (a) 未注入 closers 且独立测试进程解析不到宿主包 → 退回 original，保住合成 closer
+    // (a) 显式声明「宿主里拿不到 closers」→ 退回 original，保住合成 closer
     let origCalls = 0
     class FallbackCorpus {
       constructor(p) { this._persistence = p; this._ctx = { sessions: new Map() } }
@@ -575,7 +575,7 @@ try {
     }
     const pA = makePersistence()
     const cA = new FallbackCorpus(pA)
-    const stopA = installFastLoad({ sessionQuery: { _corpus: cA }, persistence: pA, diag: () => {} })
+    const stopA = installFastLoad({ sessionQuery: { _corpus: cA }, persistence: pA, diag: () => {}, closers: null })
     const resFallback = await cA.load('s-fast')
     check('缺少 closers 时退回原实现（origCalls=1）', origCalls, 1)
     check('退回后保留合成 closer', resFallback.events.length, 2)
@@ -869,7 +869,13 @@ try {
     mkdirSync(sDir, { recursive: true })
     const origEvents = [
       { type: 'turn/start', seq: 0, time: 1, data: { turn: 1 } },
-      { type: 'user/message', seq: 1, time: 2, data: { id: 'u1', role: 'user', content: [{ type: 'text', text: '真实Markdown与Fork正文' }] } },
+      {
+        type: 'user/message',
+        seq: 1,
+        time: 2,
+        surfaceOp: 'append',
+        data: { id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '真实Markdown与Fork正文' }] },
+      },
       { type: 'turn/end', seq: 2, time: 3, data: { turn: 1, reason: { kind: 'completed' } } },
     ]
     writeLog(sDir, { version: 4, id: sid, createdAt: 1, cwd: 'G:\\x', isSeeded: false, delegationDepth: 0 }, [origEvents])

@@ -1,5 +1,142 @@
 # Changelog
 
+## 0.5.5
+
+Audit of 0.5.4 against host 0.2.2-rc.3 / rc.5 (the relevant packages are
+byte-identical in both). Every item below was reproduced on the real host and
+then re-verified with `node e2e.mjs`, which boots the installed host plugins
+plus this plugin over copies of three real sessions (up to 13,768 events /
+5.8 M characters).
+
+### Symbol marker removed: `Reflect.ownKeys` no longer sees anything foreign
+
+`0.5.4` hung `SLIMMED_EVENT` on every cleared event. The host validates with
+`enumerableStringKeys` → `Reflect.ownKeys`, so **any** Symbol key makes
+`isJsonValue` false and `snapshotJsonValue` undefined. Consequences measured on
+rc.3 and rc.5:
+
+| path | symptom |
+|---|---|
+| `SessionController.fork` → `materializeAppendBatch` | fork failed outright |
+| `handle.append` → `materializeAppendBatch` | append rejected |
+| `Session.create` | `seed event at index N is not losslessly JSON-serializable` |
+
+The marker now lives in a `WeakSet` registered on `globalThis` under
+`Symbol.for('dsh.sessionFirstpaint.slimmedEvents')`, so it still survives HMR
+but never touches the event object:
+
+```js
+if (slimmed) getSlimmedSet().add(out)   // no own key at all
+```
+
+`lib/refill.js` (new) adds the one missing piece: `slimEvent(slimEvent(x))`
+must keep the mark, because a second pass sees cleared text and cannot tell
+"slimmed" from "host-original empty". Verified:
+`Reflect.ownKeys(slim) === ['type','seq','time','data','…']` — strings only,
+and `isJsonValue(slim) === true`.
+
+### Export lost 67 % of the content (ZIP/JSONL) and 84 % (Markdown)
+
+`readSessionLogText` reads through `persistence.open(id,'read')` →
+`readStoredLog`, which returns `coldLogMemo` verbatim — i.e. slimmed events. The
+ZIP/JSONL path never went through the display refill, so a 8.5 MB log exported
+as 2.8 MB of empty bodies. Markdown went through `sessionQuery.readSession`,
+which hands `loaded.events` straight to `formatSessionMarkdown`.
+
+Now both observe entry points refill from disk and keep the memo slim:
+
+| export path | before | after |
+|---|---|---|
+| `readSessionLogText` (ZIP/JSONL) | 0 of 3,808 slimmed bodies restored | 13,768 / 13,768, 5,818,458 characters |
+| `readSession` (Markdown) | same | 13,768 events, 5,818,458 characters |
+| `coldLogMemo` after export | — | still `slim: true` |
+
+`lib/slim-memo.js` also skips memo entries whose `status !== 'current'`
+(historical/prepared generations must not be re-slimmed) and bypasses the cache
+while re-reading, so the un-slimmed copy never replaces the slim one.
+
+### Fork built children out of empty bodies
+
+`fork` takes `observeSession(sessionId).events` as the seed. With a slimmed memo
+that seed is hollow, so the child session starts with empty messages. Worse, the
+crash in the table above aborted the fork before it could even be reported.
+
+`observeSession` now refills **only when the caller is `fork`** (stack probe for
+`dsh-api-session-controller`'s `fork` / a `fork-caller` frame). The returned
+lease is wrapped through spread plus an explicit `retain` / `Symbol.dispose`
+forward, so disposal and pinning semantics are unchanged. If a slimmed event
+cannot be read back from disk the fork is refused instead of silently producing
+a hollow child:
+
+```js
+if (!complete) throw new Error(`fork refused: could not refill slimmed events …`)
+```
+
+Plain `observeSession` (subagent catalog, `list-children`, …) still returns the
+slim lease — measured 0 characters, i.e. the performance path was not traded
+away for this fix.
+
+### Write guard silently dropped events (seq gaps)
+
+`isPlaceholderBody` only recognised the Symbol, so after a `structuredClone`
+the guard stopped matching. It also ignored `tool/ptc-dispatch`, and
+`materialize` was not registered under `PATCHED`, so re-installing stacked
+wrappers.
+
+When the refill failed the guard **removed** the offending events from the batch
+— that writes a log with a hole in it, which `assertContiguous` rejects later.
+It now refuses the write:
+
+```
+WRITEGUARD-REFUSE id=session-absent-e2e refilled=0
+Error: write-guard refused to persist unrecoverable slimmed placeholder(s)
+```
+
+### Heap guard and decode activity were not connected
+
+`load-activity.js` existed but nothing consumed it, so the forced GC could fire
+in the middle of a synchronous full decode. `heap-guard` now calls
+`activeLoads()` and defers above the soft threshold (never above the hard one),
+counting the deferrals for the log line. It also keeps a single global instance
+(`Symbol.for('dsh.sessionFirstpaint.heapGuard.stop')`) so HMR cannot leak an
+inspector session or a timer.
+
+### `listArtifacts` cache must yield to newer hosts
+
+The module re-implements `listArtifacts`. On hosts that already cache headers
+(`listedHeaders`) or return a non-array, the self-check compared against
+`[]` and enabled the cache — and the `mineRes`/`theirs` race could throw. It now
+detects `listedHeaders`, compares only when the host really returns an array,
+and restores the original method the moment it finds a mismatch.
+
+### Smaller fixes carried in from the audit branches
+
+| file | fix |
+|---|---|
+| `lib/slim-events.js` | count saved bytes per cleared field instead of `JSON.stringify` on every whole event (two full serialisations per event) |
+| `lib/fast-load.js` | resolve `interruptedTurnClosers` through `resolveDshSession`, and fall back to the original `load` when it is unavailable (was silently dropping synthetic closers: 18 events instead of 20) |
+| `lib/query-fast.js` | `readSession` did not re-install under `PATCHED` (stacked wrappers); the list cache never refreshed `cachedAt` once the 15-minute age limit fired |
+| `lib/history-cap.js` | `refillPageBodies` only ran for hot sessions, and `stripStreams` overwrote refilled records |
+| `lib/surface-body.js` | marked `SURFACE_LOADED` even when the refill failed, so it never retried; share the injected `rangeReader` |
+| `lib/surface-body-patch.js` | `seedLooksSlim` only recognised single-block messages; a second install now retargets the loader instead of being a no-op |
+| `lib/range-reader.js` | negative cache could never be cleared; `DSH_HOME` was ignored |
+| `lib/tail-read.js` | a torn tail byte rejected the whole 4 MB window and re-read the file from the start |
+| `lib/frame-split.js` | `chunkEvents` ignored `eventsPerFrame` |
+| `lib/catalog-fast.js` | served a stale disk projection for **live** sessions; stats were never reset |
+| `lib/profile.js` | `installQueryProbe`'s dispose overwrote an outer `readSession` wrapper |
+| `lib/memo-budget.js` | did not reconcile `coldLogMemo.delete` done by the host itself (phantom 4.6 MB) |
+| `index.js` | cold-fallback and un-narrowed `follow` branches skipped `refillSnapshotBodies`; one shared `rangeReader` for every consumer instead of one per module |
+
+### Verification
+
+```
+node test.mjs   # 26 offline cases
+node e2e.mjs    # 20 checks against the installed host + real sessions
+```
+
+`e2e.mjs` resolves the host from `DSH_INSTALL_DIR` (or the global npm root), so it
+skips cleanly on machines without an installation.
+
 ## 0.5.4
 
 Fixes the blank-history regression reported as issue #3: after 0.5.3, opening a

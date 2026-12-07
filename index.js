@@ -1304,7 +1304,7 @@ export function apply(ctx, config) {
   // （43.5 MB 文件、82,444 行、峰值堆 +342 MB），而需要的 catalog 事件只有 240 条。
   // 磁盘投影缓存里已有折叠好的结果，命中即返回；非 list-children 调用方一律走原实现。
   ctx.effect(
-    () => installCatalogFastPath({ sessionQuery: ctx.sessionQuery, diag }),
+    () => installCatalogFastPath({ sessionQuery: ctx.sessionQuery, sessions: ctx.sessions, diag }),
     'session-firstpaint: catalog fast path',
   )
   // 会话列表 header 缓存：`persistence.list()` 每次 2.0~2.7 秒（2,072 个会话），

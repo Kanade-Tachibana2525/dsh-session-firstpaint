@@ -4,12 +4,15 @@
  * 不进宿主、不碰真实会话。运行：node test.mjs
  */
 
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { constants, zstdCompressSync } from 'node:zlib'
 
 import { apply, lastColdOpen } from './index.js'
+import { installFrameSplit } from './lib/frame-split.js'
+import { createRangeReader } from './lib/range-reader.js'
+import { readTailEventsFromFile } from './lib/tail-read.js'
 
 let failures = 0
 function check(label, actual, expected) {
@@ -299,6 +302,82 @@ try {
     for await (const _ of c3.follow({ address: { kind: 'session', sessionId: 'w' } }, new AbortController().signal)) { /* 消费完 */ }
     check('未指定时按 500 收窄到 60', seen3[0], 60)
     for (const c of cleaners3) c?.()
+  }
+
+  console.log('用例 9：range-reader 不写入负缓存、文件迁移重定位与 DSH_HOME 支持')
+  {
+    const homeA = join(dir, 'dsh-home-a')
+    const sessionsA = join(homeA, 'sessions')
+    const sid = 'session-range-test'
+    const ws1 = join(sessionsA, 'ws1', sid)
+    const ws2 = join(sessionsA, 'ws2', sid)
+    mkdirSync(join(sessionsA, 'ws1'), { recursive: true })
+    mkdirSync(join(sessionsA, 'ws2'), { recursive: true })
+
+    const prevDshHome = process.env.DSH_HOME
+    process.env.DSH_HOME = homeA
+    try {
+      const rr = createRangeReader({ diag: () => {} })
+      // 1. 首次找不到时不应永久负缓存
+      check('首次不存在返回 undefined', rr({ id: sid }, 0, 1), undefined)
+
+      // 2. 落盘后同一 reader 实例应立刻定位成功
+      mkdirSync(ws1, { recursive: true })
+      const ev = { type: 'user/message', seq: 0, time: 1, data: { id: 'u0', role: 'user', content: [{ type: 'text', text: 'range-ok' }] } }
+      writeLog(ws1, { version: 4, id: sid, createdAt: 1, cwd: 'G:\\x', isSeeded: false, delegationDepth: 0 }, [[ev]])
+      const found1 = rr({ id: sid }, 0, 1)
+      check('新建落盘后同一 reader 命中（无负缓存）', found1?.[0]?.data?.content?.[0]?.text, 'range-ok')
+
+      // 3. 文件迁移到 ws2 后，ENOENT 应同步失效 pathCache 并重新定位
+      renameSync(ws1, ws2)
+      const found2 = rr({ id: sid }, 0, 1)
+      check('迁移目录后重新定位成功', found2?.[0]?.data?.content?.[0]?.text, 'range-ok')
+    } finally {
+      if (prevDshHome === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = prevDshHome
+    }
+  }
+
+  console.log('用例 10：frame-split 遵守 eventsPerFrame 配置')
+  {
+    const encodedFrames = []
+    class FakePersistence {
+      constructor() { this.compression = 'zstd' }
+      async encodeMaterialization(_meta, _inherited, events) {
+        encodedFrames.push(`header:${events.length}`)
+        return Buffer.from(`H:${events.length}\n`)
+      }
+      async encodeEventBatch(events) {
+        encodedFrames.push(`batch:${events.length}`)
+        return Buffer.from(`B:${events.length}\n`)
+      }
+    }
+    const fp = new FakePersistence()
+    const stopSplit = installFrameSplit({ persistence: fp, eventsPerFrame: 10, diag: () => {} })
+    const batch25 = Array.from({ length: 25 }, (_, i) => ({ seq: i }))
+    await fp.encodeMaterialization({ id: 's' }, 0, batch25)
+    check('25 条事件按 limit=10 切为 header+10+10+5', encodedFrames, ['header:0', 'batch:10', 'batch:10', 'batch:5'])
+    stopSplit()
+  }
+
+  console.log('用例 11：tail-read 遇到末尾 torn tail 仍走尾部切片读取')
+  {
+    const tornPath = join(dir, 'torn-tail.jsonl.zstd')
+    const skippableSize = 4 * 1024 * 1024 + 16384
+    const skipHdr = Buffer.alloc(8)
+    skipHdr.writeUInt32LE(0x184D2A50, 0)
+    skipHdr.writeUInt32LE(skippableSize, 4)
+    const skipFrame = Buffer.concat([skipHdr, Buffer.alloc(skippableSize)])
+    const tailEvents = makeEvents(60)
+    const tailFrames = []
+    for (let i = 0; i < tailEvents.length; i += 15) tailFrames.push(frame(tailEvents.slice(i, i + 15)))
+    const tornResidue = Buffer.from([0x28, 0xb5, 0x2f])
+    writeFileSync(tornPath, Buffer.concat([frame([JSON.stringify(header)]), skipFrame, ...tailFrames, tornResidue]))
+
+    const res = await readTailEventsFromFile({ path: tornPath, maxMessages: 30, turnWindow: 3 })
+    check('torn tail 时仍命中尾部读取（fromFileStart=false）', res?.fromFileStart, false)
+    check('torn tail 时仅读取 4MB 尾窗而非全文件', res?.bytesRead, 4 * 1024 * 1024)
+    check('torn tail 时返回完整末尾 cursor', res?.cursor, tailEvents.at(-1).seq)
   }
 } finally {
   rmSync(dir, { recursive: true, force: true })

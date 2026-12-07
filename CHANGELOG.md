@@ -1,23 +1,104 @@
 # Changelog
 
-## 0.5.4 (unreleased)
+## 0.5.4
+
+Fixes the blank-history regression reported as issue #3: after 0.5.3, opening a
+large session and scrolling back, or switching away and back, showed every user
+message and assistant reply as empty text, with only the timing rows, images and
+empty bubbles left.
+
+### `lib/slim-events.js` + `lib/surface-body.js` — mixed-block messages were never refilled
+
+`mayNeedBody` returned false as soon as it saw any `image`/`tool-call` block:
+
+```js
+if (block.type !== 'text' && block.type !== 'reasoning') return false
+```
+
+So a message shaped `[reasoning, text(""), tool-call]` -- which is what an
+assistant turn that calls a tool looks like after per-block clearing -- counted
+as "has body" and was never refilled. Measured on c6fe563f:
+
+| | before | after |
+|---|---|---|
+| mixed-block messages detected | 0 | 10,544 |
+| empty text blocks in `deriveMessages` | 1,194 / 1,194 (100%) | 0 / 1,198 |
+
+The obvious fix -- "refill when every text block is empty" -- is also wrong, and
+that is why this took three attempts. I scanned all 2,236 sessions, 678,948
+message events: the disk already contains **1,908** legitimately empty-text
+messages, all shaped `[reasoning(""), tool-call]` because the model produced no
+reasoning content. They are byte-identical to slim output. No content-based
+predicate can separate them: it either misses real slimmed events or refills
+host-original empty ones.
+
+So the clearing side now marks what it cleared:
+
+```js
+const SLIMMED_EVENT = Symbol.for('dsh.sessionFirstpaint.slimmedEvent')
+```
+
+Non-enumerable and globally registered, so it survives HMR, stays out of
+`JSON.stringify`/`Object.keys`/`structuredClone`, and never reaches disk.
+`slimEvent` sets it only when it actually blanked a non-empty text block;
+`surface-body.mayNeedBody` and `write-guard.isPlaceholderBody` now read only
+the marker.
+
+The write guard mattered separately: its old single-block test
+(`content.length === 1 && content[0].text === ''`) missed multi-block and mixed
+cases, so slimmed empty bodies could be written back to disk irreversibly.
+
+### `lib/history-cap.js` + `index.js` — display paths never refilled at all
+
+`surface-body` only refills `session.surface.nodes`, which is the tail context
+sent to the model. The two paths the user actually looks at are different
+entries and were untouched:
+
+- `HistoryController.events()` -- scrolling back and jump-to-seq. Returns any
+  interval, not the tail.
+- `SessionController.follow()` snapshot -- the first screen when switching back
+  to a session that is already in `coldLogMemo`.
+
+Both now refill before returning, using the same `rangeReader` the windowed log
+uses (shared frame-index cache). Only events carrying the marker are replaced;
+everything else keeps its reference. Measured:
+
+| path | records | empty text blocks |
+|---|---|---|
+| history page | 200 | 221 -> 0 |
+| follow snapshot | 80 | 68 -> 0 |
+
+Cost is one range read per page: 200 events across a 719-seq span took 476 ms,
+80 events took 409 ms. Both are skipped entirely when the page holds no marked
+event, so a session that has not been through slim pays nothing.
+
+### Not fixed: the `prepare` signature claim in issue #3
+
+The report says `SessionStore.prepare(data, options)` has no `options.seed`, so
+`seedLooksSlim` is always false. That does not hold on this host: `0.2.2-rc.5`
+wires `prepare(id, options)` with `options.seed` present, and the live log shows
+the refill working (`SLIMMEMO stored=1` then
+`SURFACEBODY prepared=2 slimSeeds=2 loaded=2 | nodes=2032 replaced=1212`). The
+report is against `0.2.3-alpha.4`, which may have changed the signature. Not
+changing anything until that version's actual signature is known.
+
+### Diagnostic
 
 `fast-load` now logs which event types were cloned:
 `FASTLOAD-CLONE id=… cloned=N by step/start:… assistant/message:…`. Only emitted
-when `cloned > 0`, so the clean path costs nothing.
+when `cloned > 0`.
 
-This is a diagnostic, not a fix. It exists because both freeze bugs above were
-found the same way: `cloned` refused to reach zero and the aggregate line said
-nothing about why. The breakdown showed whole sessions un-frozen in one shot
-(43,189 and 99,430 events, every type), which pointed at "decoded before the fix
-landed" rather than "one event type missed".
+This is how both freeze bugs in 0.5.2/0.5.3 were found: `cloned` refused to reach
+zero and the aggregate line said nothing about why. The breakdown showed whole
+sessions un-frozen in one shot (43,189 and 99,430 events, every type), which
+pointed at "decoded before the fix landed" rather than "one event type missed".
 
 Verified clean: five sessions decoded after 0.5.3 load (759b2019, 2a077d04,
-67aa8cad, 86cab85f, 7cfcd6b0) never appear in `FASTLOAD-CLONE`. The only two
-ids that still do are sessions decoded during the first 68 seconds of the
-process, before the fix was loaded; their counts are byte-identical on every
-occurrence (43,189 and 99,430), so they are the same stale objects being
-re-cloned, not an ongoing leak.
+67aa8cad, 86cab85f, 7cfcd6b0) never appear in `FASTLOAD-CLONE`. The only two ids
+that still do are sessions decoded during the first 68 seconds of the process,
+before the fix was loaded; their counts are byte-identical on every occurrence
+(43,189 and 99,430), so they are the same stale objects being re-cloned, not an
+ongoing leak.
 
 ## 0.5.3
 

@@ -30,6 +30,7 @@ import { installFastLoad } from './lib/fast-load.js'
 import { installQueryFastPath } from './lib/query-fast.js'
 import { installPrefetch, PREFETCH_DEFAULTS } from './lib/prefetch.js'
 import { installHistoryCap } from './lib/history-cap.js'
+import { isSlimmedEvent } from './lib/slim-events.js'
 import { installMemoBudget, MEMO_BUDGET_DEFAULTS } from './lib/memo-budget.js'
 import { installSlimMemo } from './lib/slim-memo.js'
 import { installWriteGuard } from './lib/write-guard.js'
@@ -690,6 +691,89 @@ function flushBurst() {
 let burstCap = DEFAULT_MAX_MESSAGES
 
 /**
+ * 供 `follow` 补正文用的区间读取器（由 `apply` 赋值）。
+ *
+ * `follow` 在模块级函数里，拿不到 `apply` 的局部变量；而窗口化日志与
+ * 历史页都需要同一个实例（帧索引按会话 LRU 缓存，复用能省重复建索引）。
+ *
+ * 未赋值时（如 `apply` 提前返回）补正文整体跳过，退回旧行为。
+ */
+let bodyRangeReader
+
+/** 补正文累计条数，供 `REFILL` 汇总行使用。 */
+let refilledTotal = 0
+
+/**
+ * 给 `follow` 交出的 snapshot 帧补回真实正文。
+ *
+ * ## 为什么热开也要补（issue #3 第 2 条）
+ *
+ * 冷开首帧走 `tail-read` 直接读盘，本来就有正文。但会话一旦进入
+ * `coldLogMemo`（瘦身）或被 resume 成热会话，再切回来时 `snapshot.records`
+ * 直接来自瘦身后的 `live Session`——整屏文字瞬间空白。
+ *
+ * 客户端 `loadOlder` 走 `HistoryController.events`（已在 `history-cap` 补），
+ * 但**首屏**走的是这条 `follow` 路径，两者是不同入口，必须各补一次。
+ *
+ * @param {object} frame - `follow` 产出的帧。
+ * @param {string | undefined} sessionId - 会话 id。
+ * @param {object} ctx - 插件上下文。
+ * @returns {object} 补过的帧（无需补时原样返回）。
+ */
+function refillSnapshotBodies(frame, sessionId, ctx) {
+  if (bodyRangeReader === undefined || sessionId === undefined) return frame
+  if (frame?.type !== 'snapshot' || !Array.isArray(frame.records)) return frame
+
+  let lo = Infinity
+  let hi = -Infinity
+  let need = 0
+  for (const record of frame.records) {
+    const event = record?.event
+    if (!isSlimmedEvent(event)) continue
+    const seq = event.seq
+    if (typeof seq !== 'number') continue
+    need += 1
+    if (seq < lo) lo = seq
+    if (seq > hi) hi = seq
+  }
+  if (need === 0) return frame
+
+  let session
+  try {
+    session = ctx?.sessions?.get(sessionId)
+  } catch {
+    return frame
+  }
+  if (session === undefined) return frame
+
+  let real
+  try {
+    real = bodyRangeReader(session, lo, hi + 1)
+  } catch {
+    return frame
+  }
+  if (!Array.isArray(real) || real.length === 0) return frame
+
+  const bySeq = new Map()
+  for (const event of real) {
+    if (typeof event?.seq === 'number') bySeq.set(event.seq, event)
+  }
+  if (bySeq.size === 0) return frame
+
+  let refilled = 0
+  const next = frame.records.map((record) => {
+    if (!isSlimmedEvent(record?.event)) return record
+    const hit = bySeq.get(record.event.seq)
+    if (hit === undefined) return record
+    refilled += 1
+    return { ...record, event: hit }
+  })
+  if (refilled === 0) return frame
+  refilledTotal += refilled
+  return { ...frame, records: next }
+}
+
+/**
  * 替换 prototype 上的 follow，返回还原函数。
  * @param {object} ctx - 插件上下文（含三个注入服务）。
  * @param {object | undefined} config - 插件配置（由 apply 传入，不能读 ctx.config）。
@@ -821,7 +905,7 @@ function installPatch(ctx, config, prefetch) {
           // 后续切换就不会再来 abort 这条流（否则界面刚渲染就被打断）。
           if (entry !== undefined) entry.settled = true
         }
-        yield frame
+        yield refillSnapshotBodies(frame, sessionId, ctx)
       }
       return
     }
@@ -1113,7 +1197,15 @@ export function apply(ctx, config) {
   // 2026-11-20：改写默认关闭。理由见 lib/history-cap.js 顶部——客户端的
   // `native` 消费分支不做锚点补偿，只依赖 `overflow-anchor`，而该属性在
   // 滚动动效激活时被置为 `none`；两者叠加时改写页长会让内容跳动。
-  // 现在这里只保留每页耗时/体积计时，回包原样透传。
+  //
+  // 2026-12-07：新增**正文补全**（issue #3）。`surface-body` 只补
+  // `session.surface.nodes`（发给 LLM 的尾部），而历史页是任意区间，
+  // 两者不重叠——上滚翻页和切回热会话拿到的都是瘦身后的空正文。
+  // 这里按页内 `[minSeq, maxSeq+1)` 从磁盘补回真身，不改任何分页语义。
+  //
+  // `rangeReader` 与窗口化日志共用同一个实例：帧索引按会话 LRU 缓存，
+  // 两处复用能省掉重复建索引（实测 48062 帧的会话建索引约 30 ms）。
+  bodyRangeReader = createRangeReader({ diag })
   ctx.effect(
     () => installHistoryCap({
       sessionController: ctx.sessionController,
@@ -1121,6 +1213,7 @@ export function apply(ctx, config) {
       rewrite: config?.historyRewrite === true,
       turnMinMessages: config?.historyTurnMinMessages,
       trimStream: config?.historyTrimStream,
+      rangeReader: bodyRangeReader,
       diag,
     }),
     'session-firstpaint: history page cap',

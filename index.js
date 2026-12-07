@@ -1368,8 +1368,8 @@ export function apply(ctx, config) {
         windowEvents: config?.windowEvents,
         enabled: resolveWindowEnabled(config),
         // 按区间读取（双滑窗的「上翻窗」数据源）：只解压涉及的那几百个帧，
-        // 实测 1500 条约 100 ms，单条约 5 ms。不再全量回盘。
-        rangeRead: createRangeReader({ diag }),
+        // 实测 1500 条约 100 ms，单条约 5 ms。复用 bodyRangeReader 共享帧索引。
+        rangeRead: bodyRangeReader,
         diag,
       })
       windowedLog = handle

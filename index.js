@@ -717,10 +717,9 @@ let refilledTotal = 0
  *
  * @param {object} frame - `follow` 产出的帧。
  * @param {string | undefined} sessionId - 会话 id。
- * @param {object} ctx - 插件上下文。
  * @returns {object} 补过的帧（无需补时原样返回）。
  */
-function refillSnapshotBodies(frame, sessionId, ctx) {
+function refillSnapshotBodies(frame, sessionId) {
   if (bodyRangeReader === undefined || sessionId === undefined) return frame
   if (frame?.type !== 'snapshot' || !Array.isArray(frame.records)) return frame
 
@@ -738,17 +737,9 @@ function refillSnapshotBodies(frame, sessionId, ctx) {
   }
   if (need === 0) return frame
 
-  let session
-  try {
-    session = ctx?.sessions?.get(sessionId)
-  } catch {
-    return frame
-  }
-  if (session === undefined) return frame
-
   let real
   try {
-    real = bodyRangeReader(session, lo, hi + 1)
+    real = bodyRangeReader({ id: sessionId }, lo, hi + 1)
   } catch {
     return frame
   }
@@ -905,7 +896,7 @@ function installPatch(ctx, config, prefetch) {
           // 后续切换就不会再来 abort 这条流（否则界面刚渲染就被打断）。
           if (entry !== undefined) entry.settled = true
         }
-        yield refillSnapshotBodies(frame, sessionId, ctx)
+        yield refillSnapshotBodies(frame, sessionId)
       }
       return
     }
@@ -995,17 +986,17 @@ function installPatch(ctx, config, prefetch) {
         return
       }
 
-      // 尾部读没成功：回到原实现，先启动再把它的首帧原样转交。
+      // 尾部读没成功：回到原实现，先启动再把它的首帧转交（若有瘦身事件同样补正文）。
       if (startInner()) {
         try {
           const first = await pending
           if (first.done === true) return
-          yield first.value
+          yield refillSnapshotBodies(first.value, sessionId)
           for (;;) {
             if (aborted()) return
             const next = await inner.next()
             if (next.done === true) return
-            yield next.value
+            yield refillSnapshotBodies(next.value, sessionId)
           }
         } finally {
           await inner.return?.(undefined)
@@ -1014,7 +1005,9 @@ function installPatch(ctx, config, prefetch) {
       }
     }
 
-    yield* original.call(this, request, merged)
+    for await (const frame of original.call(this, request, merged)) {
+      yield refillSnapshotBodies(frame, sessionId)
+    }
   }
 
   Object.defineProperty(proto, 'follow', {
@@ -1143,11 +1136,16 @@ export function apply(ctx, config) {
   //
   // 成本：正常发消息的批次是 1~2 条新事件（不含占位），零开销。只有批量
   // 补写历史那种本不该发生的情形才会回盘。
+  const sessionsRoot = typeof ctx.sessionPersistence?.root === 'string' && ctx.sessionPersistence.root !== ''
+    ? ctx.sessionPersistence.root
+    : undefined
+
   let writeGuard = () => {}
   ctx.effect(
     () => {
       writeGuard = installWriteGuard({
         persistence: ctx.sessionPersistence,
+        sessionsRoot,
         diag,
       })
       return () => {
@@ -1174,7 +1172,7 @@ export function apply(ctx, config) {
   //   试过「只看 shadowedSeqs 预测」，18 个会话里 15 个精确、3 个各差 1 条。
   //   replace 的嵌套语义与 sourceEventSeqs 的引用关系耦合，启发式复刻不了。
   //   老老实实跑 fold —— Session 构造本来就会跑，只是拿 surface.nodes 而已。
-  const surfaceLoader = new SurfaceBodyLoader({ diag })
+  const surfaceLoader = new SurfaceBodyLoader({ sessionsRoot, diag })
   let surfaceBody = () => {}
   ctx.effect(
     () => {
@@ -1205,17 +1203,24 @@ export function apply(ctx, config) {
   //
   // `rangeReader` 与窗口化日志共用同一个实例：帧索引按会话 LRU 缓存，
   // 两处复用能省掉重复建索引（实测 48062 帧的会话建索引约 30 ms）。
-  bodyRangeReader = createRangeReader({ diag })
+  const reader = createRangeReader({ sessionsRoot, diag })
+  bodyRangeReader = reader
   ctx.effect(
-    () => installHistoryCap({
-      sessionController: ctx.sessionController,
-      pageEvents: config?.historyPageEvents,
-      rewrite: config?.historyRewrite === true,
-      turnMinMessages: config?.historyTurnMinMessages,
-      trimStream: config?.historyTrimStream,
-      rangeReader: bodyRangeReader,
-      diag,
-    }),
+    () => {
+      const stopCap = installHistoryCap({
+        sessionController: ctx.sessionController,
+        pageEvents: config?.historyPageEvents,
+        rewrite: config?.historyRewrite === true,
+        turnMinMessages: config?.historyTurnMinMessages,
+        trimStream: config?.historyTrimStream,
+        rangeReader: reader,
+        diag,
+      })
+      return () => {
+        stopCap()
+        if (bodyRangeReader === reader) bodyRangeReader = undefined
+      }
+    },
     'session-firstpaint: history page cap',
   )
   // 分段计时补丁：只读计时，不改变任何行为，用来定位冷读的各段耗时。

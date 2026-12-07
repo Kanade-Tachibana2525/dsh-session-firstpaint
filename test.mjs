@@ -4,12 +4,17 @@
  * 不进宿主、不碰真实会话。运行：node test.mjs
  */
 
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { constants, zstdCompressSync } from 'node:zlib'
 
 import { apply, lastColdOpen } from './index.js'
+import { installCatalogFastPath } from './lib/catalog-fast.js'
+import { installMemoBudget } from './lib/memo-budget.js'
+import { installQueryProbe } from './lib/profile.js'
+import { installQueryFastPath } from './lib/query-fast.js'
 
 let failures = 0
 function check(label, actual, expected) {
@@ -299,6 +304,109 @@ try {
     for await (const _ of c3.follow({ address: { kind: 'session', sessionId: 'w' } }, new AbortController().signal)) { /* 消费完 */ }
     check('未指定时按 500 收窄到 60', seen3[0], 60)
     for (const c of cleaners3) c?.()
+  }
+
+  console.log('用例 9：catalog-fast 在 live 会话时不短路（退回原实现读取内存态）')
+  {
+    const cacheDir = join(dir, 'projcache')
+    mkdirSync(cacheDir, { recursive: true })
+    const sid = 'session-cat-live'
+    writeFileSync(join(cacheDir, `${sid}.json`), JSON.stringify({
+      record: {
+        rows: {
+          subagentCatalog: {
+            ver: 6,
+            seq: 10,
+            val: {
+              inheritedEventCount: 0,
+              head: { values: [{ version: 1, childId: 'disk-old', childCreatedAt: 1 }], previous: null },
+            },
+          },
+        },
+      },
+    }))
+
+    // 用临时模块名 list-children.js 触发白名单调用栈，只测 live vs cold 分支
+    const callerPath = join(dir, 'list-children.js')
+    writeFileSync(callerPath, 'export function callObserve(q, id) { return q.observeSession(id) }\n')
+    const { callObserve } = await import(pathToFileURL(callerPath).href)
+
+    const liveMap = new Map()
+    class FakeQuery {
+      async observeSession(id) {
+        return { source: 'live-orig', header: { id }, projections: { values: { subagentCatalog: [{ id: 'mem-new' }] } } }
+      }
+    }
+    const q = new FakeQuery()
+    const stopCat = installCatalogFastPath({ sessionQuery: q, sessions: liveMap, cacheDir, diag: () => {} })
+
+    // 冷会话：命中磁盘缓存快捷路径
+    const coldRes = await callObserve(q, sid)
+    check('冷会话 list-children 命中磁盘 projcache', coldRes.projections.values.subagentCatalog[0]?.id, 'disk-old')
+
+    // live 会话：退回原实现读取内存最新状态
+    liveMap.set(sid, { id: sid })
+    const liveRes = await callObserve(q, sid)
+    check('live 会话退回原实现而不返回过期磁盘缓存', [liveRes.source, liveRes.projections.values.subagentCatalog[0]?.id], ['live-orig', 'mem-new'])
+    stopCat()
+  }
+
+  console.log('用例 10：profile installQueryProbe 卸载时不覆写后装的 query-fast 包装')
+  {
+    class FakePersistence { async list() { return [] } }
+    class FakeQuery {
+      async readSurface() { return {} }
+      async readSession() { return { session: {}, inheritedEventCount: 0, events: [] } }
+      async listSessions() { return [] }
+    }
+    const qp = new FakePersistence()
+    const qq = new FakeQuery()
+    const origSurface = FakeQuery.prototype.readSurface
+    const origReadSession = FakeQuery.prototype.readSession
+
+    // 顺序一：先卸载内层 probe → 不能把外层 query-fast 的 readSession 覆盖成 origReadSession
+    const stopProbe1 = installQueryProbe({ sessionQuery: qq, diag: () => {} })
+    const probeReadSession1 = FakeQuery.prototype.readSession
+    const stopFast1 = installQueryFastPath({ sessionQuery: qq, persistence: qp, diag: () => {} })
+    const fastReadSession1 = FakeQuery.prototype.readSession
+
+    stopProbe1()
+    check('未被外层接管的 readSurface 已还原', FakeQuery.prototype.readSurface === origSurface, true)
+    check('已被 query-fast 接管的 readSession 未被 probe 覆盖', FakeQuery.prototype.readSession === fastReadSession1, true)
+    stopFast1()
+    check('再卸载 query-fast 后退回其捕获的 probeReadSession', FakeQuery.prototype.readSession === probeReadSession1, true)
+    // 清理回 origReadSession 以便继续验证逆序卸载
+    Object.defineProperty(FakeQuery.prototype, 'readSession', { value: origReadSession, writable: true, configurable: true, enumerable: false })
+
+    // 顺序二：先卸载外层 query-fast，再卸载内层 probe → 回到 origReadSession
+    const stopProbe2 = installQueryProbe({ sessionQuery: qq, diag: () => {} })
+    const stopFast2 = installQueryFastPath({ sessionQuery: qq, persistence: qp, diag: () => {} })
+    stopFast2()
+    stopProbe2()
+    check('正常逆序卸载后 readSession 完全回到 origReadSession', FakeQuery.prototype.readSession === origReadSession, true)
+  }
+
+  console.log('用例 11：memo-budget 在宿主直接删除 coldLogMemo 后被动对账')
+  {
+    const memo = new Map()
+    class FakePersistence {
+      constructor() { this.coldLogMemo = memo }
+      memoizeStoredLog(id, v) { memo.set(id, v) }
+    }
+    const p = new FakePersistence()
+    const mb = installMemoBudget({ persistence: p, diag: () => {}, budgetBytes: 50 * 1024 * 1024 })
+    p.memoizeStoredLog('s1', { events: [{ seq: 0 }, { seq: 1 }] })
+    p.memoizeStoredLog('s2', { events: [{ seq: 0 }] })
+    check('写入两条后账本 entries=2', mb.stats().entries, 2)
+
+    // 模拟宿主 persistBatch 直接 coldLogMemo.delete(id)
+    memo.delete('s1')
+    memo.delete('s2')
+    const afterHostDelete = mb.stats()
+    check('宿主删缓存后对账 entries 归零', afterHostDelete.entries, 0)
+    check('宿主删缓存后对账 usedBytes 归零', afterHostDelete.usedBytes, 0)
+    check('未篡改宿主 coldLogMemo.delete 方法', memo.delete === Map.prototype.delete, true)
+    mb.stop()
   }
 } finally {
   rmSync(dir, { recursive: true, force: true })

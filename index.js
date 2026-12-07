@@ -30,7 +30,7 @@ import { installFastLoad } from './lib/fast-load.js'
 import { installQueryFastPath } from './lib/query-fast.js'
 import { installPrefetch, PREFETCH_DEFAULTS } from './lib/prefetch.js'
 import { installHistoryCap } from './lib/history-cap.js'
-import { isSlimmedEvent } from './lib/slim-events.js'
+import { refillEventsFromDisk } from './lib/refill.js'
 import { installMemoBudget, MEMO_BUDGET_DEFAULTS } from './lib/memo-budget.js'
 import { installSlimMemo } from './lib/slim-memo.js'
 import { installWriteGuard } from './lib/write-guard.js'
@@ -723,45 +723,13 @@ function refillSnapshotBodies(frame, sessionId) {
   if (bodyRangeReader === undefined || sessionId === undefined) return frame
   if (frame?.type !== 'snapshot' || !Array.isArray(frame.records)) return frame
 
-  let lo = Infinity
-  let hi = -Infinity
-  let need = 0
-  for (const record of frame.records) {
-    const event = record?.event
-    if (!isSlimmedEvent(event)) continue
-    const seq = event.seq
-    if (typeof seq !== 'number') continue
-    need += 1
-    if (seq < lo) lo = seq
-    if (seq > hi) hi = seq
-  }
-  if (need === 0) return frame
-
-  let real
-  try {
-    real = bodyRangeReader({ id: sessionId }, lo, hi + 1)
-  } catch {
-    return frame
-  }
-  if (!Array.isArray(real) || real.length === 0) return frame
-
-  const bySeq = new Map()
-  for (const event of real) {
-    if (typeof event?.seq === 'number') bySeq.set(event.seq, event)
-  }
-  if (bySeq.size === 0) return frame
-
-  let refilled = 0
-  const next = frame.records.map((record) => {
-    if (!isSlimmedEvent(record?.event)) return record
-    const hit = bySeq.get(record.event.seq)
-    if (hit === undefined) return record
-    refilled += 1
-    return { ...record, event: hit }
+  const { items, refilled } = refillEventsFromDisk(frame.records, sessionId, bodyRangeReader, {
+    extract: (record) => record?.event,
+    replace: (record, hit) => ({ ...record, event: hit }),
   })
   if (refilled === 0) return frame
   refilledTotal += refilled
-  return { ...frame, records: next }
+  return { ...frame, records: items }
 }
 
 /**
@@ -1107,11 +1075,18 @@ export function apply(ctx, config) {
   // `estimateBytes(value)` 算体积，只有它拿到的 `value.events` 已经是瘦身的，
   // 才会按 200 B/条 而不是 4600 B/条 记账。反过来装会让一个 13.6 MB 的条目
   // 被记成 321 MB，预算提前打满、把还能用的小会话挤出去。
+  const sessionsRoot = typeof ctx.sessionPersistence?.root === 'string' && ctx.sessionPersistence.root !== ''
+    ? ctx.sessionPersistence.root
+    : undefined
+  const reader = createRangeReader({ sessionsRoot, diag })
+  bodyRangeReader = reader
+
   let slimMemo = { stop() {}, stats() { return {} } }
   ctx.effect(
     () => {
       slimMemo = installSlimMemo({
         persistence: ctx.sessionPersistence,
+        rangeReader: reader,
         diag,
       })
       return () => {
@@ -1131,21 +1106,18 @@ export function apply(ctx, config) {
   //   `session.snapshotEvents(SessionLogOffset(stored.storedCount))`
   // 直接切 `session.log`，然后 `handle.append(suffix)` 落盘。
   //
-  // 本层在写盘前逐条检查：发现占位正文就按 seq 从磁盘回盘替换；读不到就把
-  // 该条从批次剔除并告警 —— 宁可少写一条，不可写坏一条。
+  // 本层在写盘前逐条检查：发现占位正文就按 seq 从磁盘回盘替换；若磁盘上
+  // 无法找回真身，直接拒写报错，避免写出空正文或 seq 断层。
   //
   // 成本：正常发消息的批次是 1~2 条新事件（不含占位），零开销。只有批量
   // 补写历史那种本不该发生的情形才会回盘。
-  const sessionsRoot = typeof ctx.sessionPersistence?.root === 'string' && ctx.sessionPersistence.root !== ''
-    ? ctx.sessionPersistence.root
-    : undefined
-
   let writeGuard = () => {}
   ctx.effect(
     () => {
       writeGuard = installWriteGuard({
         persistence: ctx.sessionPersistence,
         sessionsRoot,
+        rangeReader: reader,
         diag,
       })
       return () => {
@@ -1172,7 +1144,7 @@ export function apply(ctx, config) {
   //   试过「只看 shadowedSeqs 预测」，18 个会话里 15 个精确、3 个各差 1 条。
   //   replace 的嵌套语义与 sourceEventSeqs 的引用关系耦合，启发式复刻不了。
   //   老老实实跑 fold —— Session 构造本来就会跑，只是拿 surface.nodes 而已。
-  const surfaceLoader = new SurfaceBodyLoader({ sessionsRoot, diag })
+  const surfaceLoader = new SurfaceBodyLoader({ sessionsRoot, rangeReader: reader, diag })
   let surfaceBody = () => {}
   ctx.effect(
     () => {
@@ -1203,8 +1175,6 @@ export function apply(ctx, config) {
   //
   // `rangeReader` 与窗口化日志共用同一个实例：帧索引按会话 LRU 缓存，
   // 两处复用能省掉重复建索引（实测 48062 帧的会话建索引约 30 ms）。
-  const reader = createRangeReader({ sessionsRoot, diag })
-  bodyRangeReader = reader
   ctx.effect(
     () => {
       const stopCap = installHistoryCap({
@@ -1255,6 +1225,7 @@ export function apply(ctx, config) {
     () => installQueryFastPath({
       sessionQuery: ctx.sessionQuery,
       persistence: ctx.sessionPersistence,
+      rangeReader: reader,
       diag,
     }),
     'session-firstpaint: query fast path',

@@ -14,12 +14,15 @@ import { apply, lastColdOpen } from './index.js'
 import { installCatalogFastPath } from './lib/catalog-fast.js'
 import { installFastLoad } from './lib/fast-load.js'
 import { installFrameSplit } from './lib/frame-split.js'
+import { installHeapGuard } from './lib/heap-guard.js'
 import { installHistoryCap } from './lib/history-cap.js'
+import { installListArtifactsCache } from './lib/list-artifacts-cache.js'
+import { activeLoads, beginLoad, endLoad, takeDrainStats } from './lib/load-activity.js'
 import { installMemoBudget } from './lib/memo-budget.js'
 import { installQueryProbe } from './lib/profile.js'
 import { installQueryFastPath } from './lib/query-fast.js'
 import { createRangeReader } from './lib/range-reader.js'
-import { isSlimmedEvent, slimEvent } from './lib/slim-events.js'
+import { isSlimmedEvent, slimEvent, slimEvents } from './lib/slim-events.js'
 import { installSlimMemo } from './lib/slim-memo.js'
 import { installSurfaceBody, seedLooksSlim, SURFACE_LOADED } from './lib/surface-body-patch.js'
 import { SurfaceBodyLoader } from './lib/surface-body.js'
@@ -316,9 +319,6 @@ try {
     for (const c of cleaners3) c?.()
   }
 
-<<<<<<< HEAD
-<<<<<<< HEAD
-<<<<<<< HEAD
   console.log('用例 9：slim-events 标记不附着 Symbol 属性且跨二次瘦身保留')
   {
     const userOrig = {
@@ -418,25 +418,38 @@ try {
     check('重试补回正文且标记 SURFACE_LOADED', [retrySession.log[0].data.message.content[1].text, retrySession[SURFACE_LOADED]], ['答', true])
   }
 
-  console.log('用例 12：write-guard 拦截 tool/ptc-dispatch 且 PATCHED 防止叠加')
+  console.log('用例 12：write-guard 拦截 tool/ptc-dispatch、HMR 替换不叠包且无法回盘时拒写报错')
   {
-    const ptcSlim = slimEvent({ type: 'tool/ptc-dispatch', seq: 0, time: 1, data: { name: 'exec', content: [{ type: 'text', text: 'secret' }] } })
+    const ptcOrig = { type: 'tool/ptc-dispatch', seq: 0, time: 1, data: { name: 'exec', content: [{ type: 'text', text: 'secret' }] } }
+    const ptcSlim = slimEvent(ptcOrig)
     check('isPlaceholderBody 识别 tool/ptc-dispatch', isPlaceholderBody(ptcSlim), true)
+
+    const wgRoot = join(dir, 'wg-sessions')
+    const wgSid = 'session-wg-ok'
+    const wgDir = join(wgRoot, 'ws1', wgSid)
+    mkdirSync(wgDir, { recursive: true })
+    writeLog(wgDir, { version: 4, id: wgSid, createdAt: 1, cwd: 'G:\\x', isSeeded: false, delegationDepth: 0 }, [[ptcOrig]])
 
     class FakeWriter {
       async persistBatch(_h, events) { return events }
     }
     const w = new FakeWriter()
     const origPersist = FakeWriter.prototype.persistBatch
-    const g1 = installWriteGuard({ persistence: w, sessionsRoot: dir, diag: () => {} })
-    const afterFirst = FakeWriter.prototype.persistBatch
-    const g2 = installWriteGuard({ persistence: w, sessionsRoot: dir, diag: () => {} })
-    check('二次安装不叠包（原型函数引用不变）', FakeWriter.prototype.persistBatch === afterFirst, true)
-    const dropped = await w.persistBatch({ id: 'session-nofile' }, [ptcSlim], true, 0)
-    check('无真实文件时剔除瘦身 ptc-dispatch 避免写空盘', dropped.length, 0)
+    const g1 = installWriteGuard({ persistence: w, sessionsRoot: wgRoot, diag: () => {} })
+    const g2 = installWriteGuard({ persistence: w, sessionsRoot: wgRoot, diag: () => {} })
+    const repaired = await w.persistBatch({ id: wgSid }, [ptcSlim], true, 0)
+    check('存在真实文件时回盘还原 ptc-dispatch 原文', repaired[0]?.data?.content?.[0]?.text, 'secret')
+
+    let refusedErr = false
+    try {
+      await w.persistBatch({ id: 'session-nofile' }, [ptcSlim], true, 0)
+    } catch {
+      refusedErr = true
+    }
+    check('无真实文件时拒写报错（不制造 seq 断层）', refusedErr, true)
     g2()
     g1()
-    check('卸载后还原 persistBatch', FakeWriter.prototype.persistBatch === origPersist, true)
+    check('卸载后还原 persistBatch（HMR 替换干净）', FakeWriter.prototype.persistBatch === origPersist, true)
   }
 
   console.log('用例 13：history-cap 翻页补正文不被 stripStreams 抹空，冷会话也补回')
@@ -604,64 +617,11 @@ try {
       }
     }
     class FakeQuery {
-=======
-  console.log('用例 9：catalog-fast 在 live 会话时不短路（退回原实现读取内存态）')
-  {
-    const cacheDir = join(dir, 'projcache')
-    mkdirSync(cacheDir, { recursive: true })
-    const sid = 'session-cat-live'
-    writeFileSync(join(cacheDir, `${sid}.json`), JSON.stringify({
-      record: {
-        rows: {
-          subagentCatalog: {
-            ver: 6,
-            seq: 10,
-            val: {
-              inheritedEventCount: 0,
-              head: { values: [{ version: 1, childId: 'disk-old', childCreatedAt: 1 }], previous: null },
-            },
-          },
-        },
-      },
-    }))
-
-    // 用临时模块名 list-children.js 触发白名单调用栈，只测 live vs cold 分支
-    const callerPath = join(dir, 'list-children.js')
-    writeFileSync(callerPath, 'export function callObserve(q, id) { return q.observeSession(id) }\n')
-    const { callObserve } = await import(pathToFileURL(callerPath).href)
-
-    const liveMap = new Map()
-    class FakeQuery {
-      async observeSession(id) {
-        return { source: 'live-orig', header: { id }, projections: { values: { subagentCatalog: [{ id: 'mem-new' }] } } }
-      }
-    }
-    const q = new FakeQuery()
-    const stopCat = installCatalogFastPath({ sessionQuery: q, sessions: liveMap, cacheDir, diag: () => {} })
-
-    // 冷会话：命中磁盘缓存快捷路径
-    const coldRes = await callObserve(q, sid)
-    check('冷会话 list-children 命中磁盘 projcache', coldRes.projections.values.subagentCatalog[0]?.id, 'disk-old')
-
-    // live 会话：退回原实现读取内存最新状态
-    liveMap.set(sid, { id: sid })
-    const liveRes = await callObserve(q, sid)
-    check('live 会话退回原实现而不返回过期磁盘缓存', [liveRes.source, liveRes.projections.values.subagentCatalog[0]?.id], ['live-orig', 'mem-new'])
-    stopCat()
-  }
-
-  console.log('用例 10：profile installQueryProbe 卸载时不覆写后装的 query-fast 包装')
-  {
-    class FakePersistence { async list() { return [] } }
-    class FakeQuery {
-      async readSurface() { return {} }
->>>>>>> fix/cleanup-and-memo-accounting
       async readSession() { return { session: {}, inheritedEventCount: 0, events: [] } }
       async listSessions() { return [] }
     }
     const qp = new FakePersistence()
     const qq = new FakeQuery()
-<<<<<<< HEAD
     const origReadSession = FakeQuery.prototype.readSession
 
     const stop1 = installQueryFastPath({ sessionQuery: qq, persistence: qp, diag: () => {} })
@@ -861,6 +821,154 @@ try {
     check('宿主删缓存后对账 usedBytes 归零', afterHostDelete.usedBytes, 0)
     check('未篡改宿主 coldLogMemo.delete 方法', memo.delete === Map.prototype.delete, true)
     mb.stop()
+  }
+
+  console.log('用例 23：slim-memo 在导出调用栈自动回盘还原正文且不污染 coldLogMemo')
+  {
+    const expRoot = join(dir, 'exp-sessions')
+    const sid = 'session-exp-refill'
+    const sDir = join(expRoot, 'ws1', sid)
+    mkdirSync(sDir, { recursive: true })
+    const origEvents = [
+      { type: 'turn/start', seq: 0, time: 1, data: { turn: 1 } },
+      { type: 'user/message', seq: 1, time: 2, data: { id: 'u1', role: 'user', content: [{ type: 'text', text: '完整导出正文' }] } },
+      { type: 'turn/end', seq: 2, time: 3, data: { turn: 1, reason: { kind: 'completed' } } },
+    ]
+    writeLog(sDir, { version: 4, id: sid, createdAt: 1, cwd: 'G:\\x', isSeeded: false, delegationDepth: 0 }, [origEvents])
+
+    const memo = new Map()
+    class FakeExportPersistence {
+      constructor() { this.coldLogMemo = memo }
+      memoizeStoredLog(id, v) { memo.set(id, v) }
+      async readStoredLog(_p, id) { return memo.get(id) }
+    }
+    const ep = new FakeExportPersistence()
+    const rr = createRangeReader({ sessionsRoot: expRoot, diag: () => {} })
+    const sm = installSlimMemo({ persistence: ep, rangeReader: rr, diag: () => {} })
+    ep.memoizeStoredLog(sid, { status: 'current', events: origEvents })
+    ep.memoizeStoredLog('s-prep', { status: 'prepared', events: origEvents })
+    check('status=prepared 跳过瘦身', memo.get('s-prep')?.slim, undefined)
+
+    const expCallerPath = join(dir, 'export-caller.js')
+    writeFileSync(expCallerPath, 'export function callReadStored(p, id) { return p.readStoredLog("dummy", id) }\n')
+    const { callReadStored } = await import(pathToFileURL(expCallerPath).href)
+
+    const normalStored = await ep.readStoredLog('dummy', sid)
+    check('非导出路径仍拿到瘦身缓存', isSlimmedEvent(normalStored.events[1]), true)
+    const exportStored = await callReadStored(ep, sid)
+    check('导出调用拿到完整正文', exportStored.events[1].data.content[0].text, '完整导出正文')
+    check('导出后 coldLogMemo 自身仍保持瘦身', isSlimmedEvent(memo.get(sid).events[1]), true)
+    sm.stop()
+  }
+
+  console.log('用例 24：query-fast 在 readSession（Markdown）和 Fork observeSession 自动补正文')
+  {
+    const qfRoot = join(dir, 'qf-sessions')
+    const sid = 'session-qf-refill'
+    const sDir = join(qfRoot, 'ws1', sid)
+    mkdirSync(sDir, { recursive: true })
+    const origEvents = [
+      { type: 'turn/start', seq: 0, time: 1, data: { turn: 1 } },
+      { type: 'user/message', seq: 1, time: 2, data: { id: 'u1', role: 'user', content: [{ type: 'text', text: '真实Markdown与Fork正文' }] } },
+      { type: 'turn/end', seq: 2, time: 3, data: { turn: 1, reason: { kind: 'completed' } } },
+    ]
+    writeLog(sDir, { version: 4, id: sid, createdAt: 1, cwd: 'G:\\x', isSeeded: false, delegationDepth: 0 }, [origEvents])
+    const slimEvs = slimEvents(origEvents).events
+
+    let disposed = false
+    class FakeQFQuery {
+      constructor() {
+        this._corpus = {
+          load: async () => ({ header: { id: sid }, inheritedEventCount: 0, events: slimEvs }),
+        }
+      }
+      async readSession() {
+        return { session: { id: sid }, inheritedEventCount: 0, events: slimEvs.map((e) => structuredClone(e)) }
+      }
+      async observeSession() {
+        return {
+          source: 'prepared',
+          header: { id: sid },
+          inheritedEventCount: 0,
+          events: slimEvs,
+          retain: () => ({ events: slimEvs, [Symbol.dispose]: () => {} }),
+          [Symbol.dispose]: () => { disposed = true },
+        }
+      }
+      async listSessions() { return [] }
+    }
+    const qfq = new FakeQFQuery()
+    const rr = createRangeReader({ sessionsRoot: qfRoot, diag: () => {} })
+    const stopQf = installQueryFastPath({
+      sessionQuery: qfq,
+      persistence: { root: qfRoot, async list() { return [] } },
+      rangeReader: rr,
+      diag: () => {},
+    })
+
+    const readRes = await qfq.readSession(sid)
+    check('readSession 补回正文', readRes.events[1].data.content[0].text, '真实Markdown与Fork正文')
+
+    const forkCallerPath = join(dir, 'fork-caller.js')
+    writeFileSync(forkCallerPath, 'export function callForkObserve(q, id) { return q.observeSession(id) }\n')
+    const { callForkObserve } = await import(pathToFileURL(forkCallerPath).href)
+
+    const normalObs = await qfq.observeSession(sid)
+    check('普通 observeSession 保持瘦身', isSlimmedEvent(normalObs.events[1]), true)
+    const forkObs = await callForkObserve(qfq, sid)
+    check('Fork observeSession 自动补回正文', forkObs.events[1].data.content[0].text, '真实Markdown与Fork正文')
+    forkObs[Symbol.dispose]()
+    check('Fork 包装 lease 正确透传 Symbol.dispose', disposed, true)
+    stopQf()
+  }
+
+  console.log('用例 25：list-artifacts-cache 在新版宿主（listedHeaders 或非数组返回）自动退让')
+  {
+    let origCalls = 0
+    class ModernPersist {
+      constructor() { this.listedHeaders = new Map() }
+      async listArtifacts() { origCalls += 1; return { artifacts: [], revisions: {} } }
+      async readGenerationHeader() { return undefined }
+    }
+    const mp = new ModernPersist()
+    const stopModern = installListArtifactsCache({ persistence: mp, diag: () => {} })
+    check('存在 listedHeaders 时不包装 listArtifacts', ModernPersist.prototype.listArtifacts.name, 'listArtifacts')
+    stopModern()
+
+    class NonArrayPersist {
+      async listGenerations() { return [] }
+      async listArtifacts() { origCalls += 1; return { artifacts: [1], revisions: {} } }
+      async readGenerationHeader() { return undefined }
+    }
+    const np = new NonArrayPersist()
+    const origFn = NonArrayPersist.prototype.listArtifacts
+    const stopNa = installListArtifactsCache({ persistence: np, diag: () => {} })
+    const outNa = await np.listArtifacts()
+    check('非数组返回直接透传并自动还原原方法', [Array.isArray(outNa), NonArrayPersist.prototype.listArtifacts === origFn], [false, true])
+    stopNa()
+  }
+
+  console.log('用例 26：heap-guard 接线 load-activity 与 slimEvents 省字节统计')
+  {
+    const prevHeap = process.memoryUsage
+    process.memoryUsage = () => ({ heapUsed: 3000 * 1024 * 1024 })
+    try {
+      beginLoad()
+      const stopHg = installHeapGuard({ highWaterMb: 2800, intervalMs: 20, diag: () => {} })
+      await new Promise((r) => setTimeout(r, 60))
+      const drain = takeDrainStats()
+      check('活跃解码期间 heap-guard 让路并累计 deferred', [activeLoads(), drain.deferred >= 1], [1, true])
+      stopHg()
+    } finally {
+      endLoad()
+      process.memoryUsage = prevHeap
+    }
+
+    const slimRes = slimEvents([
+      { type: 'turn/start', seq: 0, time: 1, data: { turn: 1 } },
+      { type: 'user/message', seq: 1, time: 2, data: { id: 'u', role: 'user', content: [{ type: 'text', text: 'A'.repeat(256) }] } },
+    ])
+    check('slimEvents 不用整条 JSON.stringify 也能准确统计 savedBytes', slimRes.savedBytes, 256)
   }
 } finally {
   rmSync(dir, { recursive: true, force: true })
